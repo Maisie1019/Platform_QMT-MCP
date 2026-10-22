@@ -1,236 +1,165 @@
-"""
-XTQuant客户端管理模块
-负责与迅投量化客户端的连接和数据获取
-"""
+"""Lazy XTQuant market connection with protocol-safe diagnostics."""
 
-import logging
+import contextlib
+import sys
+from datetime import datetime
+from threading import RLock
+from zoneinfo import ZoneInfo
+
 import pandas as pd
-from typing import Optional, Dict, Any
 
-logger = logging.getLogger(__name__)
+from ..config import config
+from .qmt_bridge_client import QMTBridgeMarket
+
+SDK_LOCK = RLock()
+
 
 class XTQuantClient:
-    """XTQuant客户端管理器"""
-    
     def __init__(self):
-        self._connected = False
         self._xt = None
-        
-    def connect(self) -> bool:
-        """连接到XTQuant"""
-        try:
-            import xtquant.xtdata as xt
-            self._xt = xt
-            
-            # 尝试连接
-            result = xt.connect()
-            logger.info(f"XTQuant连接结果类型: {type(result)}")
-            
-            # 测试连接是否真正可用
-            if self._test_connection():
-                self._connected = True
-                logger.info("XTQuant连接成功")
-                return True
-            else:
-                self._connected = False
-                logger.warning("XTQuant连接测试失败")
-                return False
-                
-        except Exception as e:
-            logger.error(f"XTQuant连接失败: {e}")
-            self._connected = False
-            return False
-    
-    def _test_connection(self) -> bool:
-        """测试连接是否可用"""
-        try:
-            # 尝试获取简单的股票列表来测试连接
-            test_result = self._xt.get_stock_list_in_sector('沪深A股')
-            if test_result is not None and len(test_result) > 0:
-                logger.info(f"连接测试成功，获取到 {len(test_result)} 只股票")
-                return True
-            return False
-        except Exception as e:
-            logger.debug(f"连接测试失败: {e}")
-            return False
-    
-    def is_connected(self) -> bool:
-        """检查连接状态"""
-        return self._connected
-    
-    def get_market_data(self, symbol: str, start_date: str, end_date: str) -> Optional[pd.DataFrame]:
-        """获取股票行情数据 - 修复数据结构处理"""
-        if not self._connected:
-            raise ConnectionError("XTQuant未连接，请先调用connect()方法")
-        
-        try:
-            # 确保日期格式为YYYYMMDD（xtquant期望的格式）
-            if start_date and '-' in start_date:
-                start_date = start_date.replace('-', '')
-            if end_date and '-' in end_date:
-                end_date = end_date.replace('-', '')
-                
-            # 确保日期不为空
-            if not start_date or not end_date:
-                logger.error(f"日期参数不能为空: start_date={start_date}, end_date={end_date}")
-                return None
-            
-            logger.info(f"正在获取{symbol}从{start_date}到{end_date}的数据")
-            
-            # 获取日线数据
-            data = self._xt.get_market_data(
-                stock_list=[symbol],
-                period='1d',
-                start_time=start_date,  # 使用YYYYMMDD格式
-                end_time=end_date,      # 使用YYYYMMDD格式
-                fill_data=True
-            )
-            
-            # 检查data是否为None或格式错误
-            if data is None:
-                logger.error(f"获取{symbol}数据返回None - 可能的原因：股票不存在、日期超出范围、网络连接问题")
-                return None
-            
-            if not isinstance(data, dict):
-                logger.error(f"获取{symbol}数据返回格式错误，期望dict，实际{type(data)}")
-                logger.error(f"返回数据内容: {data}")
-                return None
-                
-            logger.info(f"获取{symbol}数据成功，数据类型: {type(data)}, 数据大小: {len(data) if data else 0}")
-            
-            # xtquant返回的数据结构是 {field_name: DataFrame}
-            # 检查是否有所需的基本字段
-            required_fields = ['time', 'open', 'high', 'low', 'close', 'volume']
-            missing_fields = [field for field in required_fields if field not in data]
-            if missing_fields:
-                logger.error(f"获取{symbol}数据缺少必要字段: {missing_fields}")
-                logger.error(f"实际可用字段: {list(data.keys())}")
-                return None
-            
-            logger.info(f"数据字段检查通过，获取到字段: {list(data.keys())}")
-            
-            # 智能匹配股票代码
-            time_df = data['time']
-            available_symbols = list(time_df.index)
-            matched_symbol = None
-            
-            # 尝试多种匹配方式
-            if symbol in available_symbols:
-                # 精确匹配
-                matched_symbol = symbol
-                logger.info(f"精确匹配到股票代码: {symbol}")
-            else:
-                # 尝试去掉市场后缀匹配（如 000001.SZ -> 000001）
-                code_without_suffix = symbol.split('.')[0] if '.' in symbol else symbol
-                for avail_symbol in available_symbols:
-                    if avail_symbol == code_without_suffix:
-                        matched_symbol = avail_symbol
-                        logger.info(f"去后缀匹配成功: {symbol} -> {matched_symbol}")
-                        break
-                    elif avail_symbol.split('.')[0] == code_without_suffix:
-                        matched_symbol = avail_symbol
-                        logger.info(f"代码匹配成功: {symbol} -> {matched_symbol}")
-                        break
-            
-            if matched_symbol is None:
-                logger.error(f"股票代码 {symbol} 未找到匹配项。可用代码: {available_symbols[:10]}...")
-                return None
-            
-            # 重构数据为标准格式 DataFrame
-            try:
-                dates = time_df.columns
-                result_data = {
-                    'time': [pd.to_datetime(str(date)) for date in dates],
-                    'open': data['open'].loc[matched_symbol].values,
-                    'high': data['high'].loc[matched_symbol].values,
-                    'low': data['low'].loc[matched_symbol].values,
-                    'close': data['close'].loc[matched_symbol].values,
-                    'volume': data['volume'].loc[matched_symbol].values,
-                }
-                
-                # 添加成交额（如果存在）
-                if 'amount' in data:
-                    result_data['amount'] = data['amount'].loc[matched_symbol].values
-                
-                # 添加前收盘价（如果存在）
-                if 'preClose' in data:
-                    result_data['preClose'] = data['preClose'].loc[matched_symbol].values
-                
-                # 创建DataFrame
-                df = pd.DataFrame(result_data)
-                df.set_index('time', inplace=True)
-                
-                if df.empty:
-                    logger.warning(f"重构后的{symbol}数据为空 - 在指定日期范围内没有交易数据")
-                    logger.info(f"建议检查：1) 股票是否在此期间停牌 2) 日期范围是否有效 3) 数据权限是否充足")
-                    return None
-                
-                logger.info(f"成功获取{symbol}的{len(df)}条数据")
-                return df
-                
-            except Exception as e:
-                logger.error(f"重构{symbol}数据时出错: {e}")
-                logger.error(f"matched_symbol: {matched_symbol}, 可用数据字段: {list(data.keys())}")
-                logger.error(f"时间数据shape: {time_df.shape}, 收盘价数据shape: {data['close'].shape}")
-                return None
-                
-        except Exception as e:
-            logger.error(f"获取{symbol}数据失败: {e}")
-            return None
-    
-    def get_raw_market_data(self, symbols: list, start_date: str, end_date: str) -> Optional[Dict]:
-        """获取原始格式的多股票数据"""
-        if not self._connected:
-            raise ConnectionError("XTQuant未连接")
-        
-        try:
-            # 确保日期格式为YYYYMMDD
-            if start_date and '-' in start_date:
-                start_date = start_date.replace('-', '')
-            if end_date and '-' in end_date:
-                end_date = end_date.replace('-', '')
-                
-            # 确保日期不为空
-            if not start_date or not end_date:
-                logger.error(f"日期参数不能为空: start_date={start_date}, end_date={end_date}")
-                return None
-            
-            logger.info(f"正在获取{len(symbols)}只股票从{start_date}到{end_date}的原始数据")
-            
-            data = self._xt.get_market_data(
-                stock_list=symbols,
-                period='1d',
-                start_time=start_date,
-                end_time=end_date,
-                fill_data=True
-            )
-            
-            return data
-            
-        except Exception as e:
-            logger.error(f"获取多股票原始数据失败: {e}")
-            return None
-    
-    def get_stock_list(self, sector: str = '沪深A股') -> Optional[list]:
-        """获取股票列表"""
-        if not self._connected:
-            raise ConnectionError("XTQuant未连接")
-        
-        try:
-            return self._xt.get_stock_list_in_sector(sector)
-        except Exception as e:
-            logger.error(f"获取股票列表失败: {e}")
-            return None
-    
-    def disconnect(self):
-        """断开连接"""
-        if self._xt:
-            try:
-                self._xt.disconnect()
-                logger.info("XTQuant连接已断开")
-            except:
-                pass
         self._connected = False
+        self.last_error = None
+        self._subscriptions = {}
+        self._bridge = QMTBridgeMarket()
 
-# 全局客户端实例
-xt_client = XTQuantClient() 
+    @property
+    def backend(self):
+        return config.market.backend
+
+    @property
+    def history_source(self):
+        return 'QMT.ContextInfo.get_market_data_ex' if self.backend == 'qmt_bridge' else 'QMT.xtdata'
+
+    def bridge_status(self):
+        return self._bridge.status() if self.backend == 'qmt_bridge' else None
+
+    def connect(self):
+        try:
+            if self.backend == 'qmt_bridge':
+                self._connected = bool(self._bridge.status().get('ready'))
+                if not self._connected:
+                    raise ConnectionError('Full QMT bridge is offline; run _framework/qmt/qmt_bootstrap.py in a QMT Python model')
+                self.last_error = None
+                return True
+            if not self._connected:
+                self._subscriptions.clear()
+            with SDK_LOCK, contextlib.redirect_stdout(sys.stderr):
+                from xtquant import xtdata
+                xtdata.enable_hello = False
+                self._xt = xtdata
+                client = xtdata.connect()
+            self._connected = client is not None and client.is_connected()
+            if not self._connected:
+                raise ConnectionError('QMT market connection is unavailable')
+            self.last_error = None
+        except Exception as error:
+            self._connected = False
+            self.last_error = str(error)
+        return self._connected
+
+    def is_connected(self):
+        if self.backend == 'qmt_bridge':
+            return self.connect()
+        if self._connected and self._xt is not None:
+            try:
+                with SDK_LOCK, contextlib.redirect_stdout(sys.stderr):
+                    self._connected = self._xt.get_client().is_connected()
+            except Exception as error:
+                self._connected = False
+                self.last_error = str(error)
+        return self._connected
+
+    def require_connection(self):
+        if not self.is_connected() and not self.connect():
+            raise ConnectionError(str(self.last_error))
+
+    def get_market_data(self, symbol, start_date, end_date, download=False, dividend_type='none'):
+        self.require_connection()
+        start = pd.Timestamp(start_date).strftime('%Y%m%d')
+        end = pd.Timestamp(end_date).strftime('%Y%m%d')
+        if start > end:
+            raise ValueError('Start date must not follow end date')
+        if dividend_type not in ('none', 'front', 'back', 'front_ratio', 'back_ratio'):
+            raise ValueError('Unsupported dividend adjustment')
+        if self.backend == 'qmt_bridge':
+            with SDK_LOCK:
+                return self._bridge.history(symbol, start, end, download, dividend_type)
+        with SDK_LOCK, contextlib.redirect_stdout(sys.stderr):
+            if download:
+                self._xt.download_history_data(symbol, '1d', start, end)
+            result = self._xt.get_market_data_ex(
+                field_list=['open', 'high', 'low', 'close', 'volume', 'amount'],
+                stock_list=[symbol], period='1d', start_time=start, end_time=end,
+                dividend_type=dividend_type, fill_data=False)
+        frame = result.get(symbol)
+        if frame is None or frame.empty:
+            raise ValueError('No QMT historical data; request download or check market permissions')
+        frame = frame.copy()
+        labels = frame.index.astype(str)
+        if all(len(label) == 8 and label.isdigit() for label in labels):
+            frame.index = pd.to_datetime(labels, format='%Y%m%d')
+        elif pd.api.types.is_numeric_dtype(frame.index):
+            frame.index = pd.to_datetime(frame.index, unit='ms', utc=True).tz_convert('Asia/Shanghai').tz_localize(None).normalize()
+        else:
+            frame.index = pd.to_datetime(labels).normalize()
+        frame = frame.sort_index()
+        if frame.index.has_duplicates:
+            raise ValueError('QMT returned duplicate daily bars')
+        return frame
+
+    def quote(self, symbol):
+        self.require_connection()
+        with SDK_LOCK, contextlib.redirect_stdout(sys.stderr):
+            if self.backend == 'qmt_bridge':
+                data = self._bridge.quote(symbol)
+            else:
+                if symbol not in self._subscriptions:
+                    sequence = self._xt.subscribe_quote(symbol, period='tick', count=0)
+                    if sequence < 0:
+                        raise ConnectionError('QMT tick subscription failed')
+                    self._subscriptions[symbol] = sequence
+                data = self._xt.get_full_tick([symbol]).get(symbol)
+        if not data:
+            raise ValueError('QMT has no quote yet; wait for the next subscribed tick and retry: ' + symbol)
+        raw_time = data.get('time') or data.get('timetag')
+        if raw_time is None:
+            raise ValueError('QMT quote has no exchange timestamp')
+        if isinstance(raw_time, (int, float)) or (str(raw_time).isdigit() and len(str(raw_time)) == 13):
+            timestamp = datetime.fromtimestamp(float(raw_time) / 1000, ZoneInfo('Asia/Shanghai'))
+        else:
+            label = str(raw_time)
+            timestamp = pd.to_datetime(label, format='%Y%m%d%H%M%S' if label.isdigit() and len(label) == 14 else None)
+            if pd.isna(timestamp):
+                raise ValueError('QMT quote has an invalid timestamp')
+            timestamp = timestamp.tz_localize('Asia/Shanghai') if timestamp.tzinfo is None else timestamp.tz_convert('Asia/Shanghai')
+
+        def first_level(key):
+            values = data.get(key)
+            return values[0] if values is not None and len(values) else 0
+
+        return {
+            'symbol': symbol, 'time': timestamp.isoformat(),
+            'last': float(data.get('lastPrice', 0)),
+            'ask': float(first_level('askPrice')),
+            'bid': float(first_level('bidPrice')),
+            'ask_volume': int(first_level('askVol')),
+            'bid_volume': int(first_level('bidVol')),
+            'source': 'QMT.ContextInfo.get_full_tick' if self.backend == 'qmt_bridge' else 'QMT.get_full_tick',
+        }
+
+    def get_stock_list(self, sector='沪深A股'):
+        self.require_connection()
+        if self.backend == 'qmt_bridge':
+            raise NotImplementedError('Sector discovery is unavailable through the full-QMT bridge')
+        with SDK_LOCK, contextlib.redirect_stdout(sys.stderr):
+            return self._xt.get_stock_list_in_sector(sector)
+
+    def disconnect(self):
+        if self._xt is not None:
+            with SDK_LOCK, contextlib.redirect_stdout(sys.stderr):
+                self._xt.disconnect()
+        self._connected = False
+        self._subscriptions.clear()
+
+
+xt_client = XTQuantClient()

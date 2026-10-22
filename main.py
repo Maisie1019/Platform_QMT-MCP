@@ -1,172 +1,219 @@
-#!/usr/bin/env python3
-"""
-QuantMCP Main Entry - 模块化架构主入口
-提供智能策略生成、回测分析、股票筛选等功能
-"""
+"""Local QuantMCP server and diagnostic/backtest CLI."""
 
+import argparse
+import importlib.metadata
+import importlib.util
+import json
 import logging
-import traceback
-import asyncio
-from datetime import datetime
+import sys
+import uuid
+from pathlib import Path
 
-# 使用FastMCP 2.0
 from fastmcp import FastMCP
 
-# 导入模块化组件
-from src.config import config
+from src.config import PROJECT_ROOT, config
+from src.research import prepare_price_csv, run_backtest
+from src.stdio import isolate_native_stdout
+from src.tools import QMTStrategyTool, TradingTool
 from src.utils.xtquant_client import xt_client
-from src.tools import TradingTool, QMTStrategyTool
+from src.workspace import list_workspace_files, workspace_path
 
-# 配置日志
-import os
-
-# 确保logs目录存在  
-os.makedirs('logs', exist_ok=True)
-
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-    handlers=[
-        logging.FileHandler('logs/quantmcp.log', encoding='utf-8'),
-        logging.StreamHandler()
-    ]
-)
-logger = logging.getLogger("quantmcp")
-
-def init_system():
-    """初始化系统"""
-    logger.info("=" * 50)
-    logger.info("QuantMCP 模块化架构 v2.0 启动中...")
-    logger.info("=" * 50)
-    
-    # 初始化XTQuant连接
-    logger.info("正在初始化XTQuant连接...")
-    try:
-        if xt_client.connect():
-            logger.info("[OK] XTQuant连接成功")
-        else:
-            logger.warning("[WARNING] XTQuant连接失败，将在离线模式下运行")
-    except Exception as e:
-        logger.error(f"[ERROR] XTQuant初始化失败: {e}")
-    
-    logger.info("[OK] 系统初始化完成")
-
-# 创建FastMCP实例
-mcp = FastMCP("QuantMCP量化交易助手")
-
-# 初始化工具实例
+mcp = FastMCP('QuantMCP Local Research')
 trading_tool = TradingTool()
 qmt_tool = QMTStrategyTool()
 
+
+def doctor(check_qmt=True):
+    installed = importlib.util.find_spec('xtquant') is not None
+    connected = xt_client.connect() if check_qmt else None
+    bridge = None
+    if config.market.backend == 'qmt_bridge' and check_qmt:
+        try:
+            bridge = xt_client.bridge_status()
+        except Exception as error:
+            bridge = {'ready': False, 'reason': str(error)}
+    if not check_qmt:
+        next_step = 'Connectivity check skipped'
+    elif config.market.backend == 'qmt_bridge':
+        next_step = ('Bridge heartbeat ready; call get_quote/get_market_history to verify actual data'
+                     if connected else 'In full QMT create a Python model, paste _framework/qmt/qmt_bootstrap.py, compile and Run; MiniQMT is not required')
+    else:
+        next_step = 'QMT market connection ready' if connected else 'External XTQuant unavailable; use the full-QMT Python bridge or a supported MiniQMT service'
+    return {
+        'python': sys.executable, 'python_version': sys.version.split()[0],
+        'fastmcp_version': importlib.metadata.version('fastmcp'),
+        'xtquant_installed': installed,
+        'xtquant_version': importlib.metadata.version('xtquant') if installed else None,
+        'workspace': config.workspace.root, 'workspace_exists': Path(config.workspace.root).is_dir(),
+        'trading_mode': config.trading.mode, 'live_trading_enabled': False,
+        'qmt_userdata_exists': bool(config.trading.qmt_path) and Path(config.trading.qmt_path).is_dir(),
+        'broker_account_configured': bool(config.trading.account_id),
+        'broker_simulation_confirmed': config.trading.simulation_confirmed,
+        'market_backend': xt_client.backend, 'bridge': bridge,
+        'market_connected': connected, 'market_error': xt_client.last_error if check_qmt else None,
+        'next_step': next_step,
+    }
+
+
+@mcp.tool(annotations={'readOnlyHint': True})
+def get_system_status(check_qmt: bool = True) -> dict:
+    """Diagnose local Python, SDK, workspace and QMT connectivity without submitting orders."""
+    return doctor(check_qmt)
+
+
+@mcp.tool(annotations={'readOnlyHint': True})
+def discover_workspace(pattern: str = '*.py', limit: int = 100) -> dict:
+    """List strategy or data files below E:/quantcode using a relative glob; never executes them."""
+    return list_workspace_files(pattern, limit)
+
+
+@mcp.tool(annotations={'readOnlyHint': True})
+def preview_workspace_file(path: str, max_characters: int = 12000) -> dict:
+    """Read a bounded UTF-8 code, CSV, JSON or Markdown file inside the research workspace."""
+    resolved = workspace_path(path, must_exist=True)
+    if resolved.suffix.lower() not in ('.py', '.csv', '.json', '.md', '.txt', '.toml', '.yaml', '.yml'):
+        raise ValueError('Unsupported preview file type')
+    if not 1 <= max_characters <= 50000:
+        raise ValueError('max_characters must be between 1 and 50000')
+    with resolved.open(encoding='utf-8-sig') as stream:
+        text = stream.read(max_characters + 1)
+    return {'path': str(resolved), 'text': text[:max_characters], 'truncated': len(text) > max_characters}
+
+
 @mcp.tool()
-def place_order(symbol: str, quantity: int, price: float, direction: str = "BUY") -> str:
-    """简化下单工具
-    
-    用户只需要传入股票代码、数量和价格即可下单。
-    
-    Args:
-        symbol: 股票代码，如 000001.SZ、600000.SH
-        quantity: 买入股数（必须是100的整数倍）
-        price: 下单价格
-        direction: 交易方向，默认BUY买入，也可以是SELL卖出
-    
-    Returns:
-        下单结果
+def get_market_history(symbol: str, start_date: str, end_date: str,
+                       download: bool = False, dividend_type: str = 'none') -> dict:
+    """Read QMT daily OHLCV, optionally download missing history, and export a new CSV plus provenance.
+
+    Dates use YYYY-MM-DD. Full-QMT bridge supports dividend_type=none and configured symbols only.
+    XTQuant also supports front/back/front_ratio/back_ratio. Full QMT requires a running bridge model.
+    Returns the last ten observations and the full saved CSV path.
     """
-    try:
-        logger.info(f"MCP调用: place_order({symbol}, {quantity}, {price}, {direction})")
-        
-        result = trading_tool.place_order(
-            symbol=symbol,
-            quantity=quantity,
-            price=price,
-            direction=direction
-        )
-        
-        return result
-        
-    except Exception as e:
-        logger.error(f"place_order执行失败: {e}")
-        return f"[ERROR] 下单失败: {str(e)}"
+    import re
+    if not re.fullmatch(r'\d{6}\.(SH|SZ|BJ)', symbol):
+        raise ValueError('Use a cash-security symbol such as 000001.SZ')
+    frame = xt_client.get_market_data(symbol, start_date, end_date, download, dividend_type)
+    destination = workspace_path(config.workspace.data_dir)
+    destination.mkdir(parents=True, exist_ok=True)
+    path = destination / f'{symbol}_{uuid.uuid4().hex[:12]}.csv'
+    frame.to_csv(path, index_label='date', mode='x')
+    metadata = {'source': xt_client.history_source, 'symbol': symbol, 'start': start_date, 'end': end_date,
+                'period': '1d', 'dividend_type': dividend_type, 'fill_data': False,
+                'csv_path': str(path), 'observations': len(frame)}
+    path.with_suffix('.json').write_text(json.dumps(metadata, indent=2), encoding='utf-8')
+    return {**metadata, 'tail': json.loads(frame.tail(10).to_json(orient='table', date_format='iso'))['data']}
+
+
+@mcp.tool(annotations={'readOnlyHint': True})
+def get_quote(symbol: str) -> dict:
+    """Get real QMT last/bid/ask prices and timestamp. Never substitutes a fixed or random quote."""
+    return xt_client.quote(symbol)
+
 
 @mcp.tool()
-def cancel_order(order_id: str) -> str:
-    """撤单工具
-    
-    Args:
-        order_id: 订单ID
-    
-    Returns:
-        撤单结果
+def prepare_local_prices(source_csv: str, date_column: str = 'time', symbol_column: str = 'code',
+                          close_column: str = 'close', drop_incomplete: bool = False) -> dict:
+    """Convert a workspace long-format price CSV to a new daily price matrix without changing the source.
+
+    Supports the existing 9ETF_data.csv time/code/close layout and maps XSHE/XSHG
+    suffixes to SZ/SH. Missing dates fail unless drop_incomplete=true is explicit;
+    the source hash and every dropped date are saved in a metadata sidecar.
     """
-    try:
-        logger.info(f"MCP调用: cancel_order({order_id})")
-        
-        result = trading_tool.cancel_order(order_id=order_id)
-        
-        return result
-        
-    except Exception as e:
-        logger.error(f"cancel_order执行失败: {e}")
-        return f"[ERROR] 撤单失败: {str(e)}"
+    return prepare_price_csv(source_csv, date_column, symbol_column, close_column, drop_incomplete)
+
 
 @mcp.tool()
-def save_qmt_strategy(strategy_name: str, code: str) -> str:
-    """保存自定义策略代码到 QMT 本地策略目录"""
-    try:
-        logger.info(f"MCP调用: save_qmt_strategy({strategy_name})")
-        return qmt_tool.save_strategy(strategy_name, code)
-    except Exception as e:
-        logger.error(f"save_qmt_strategy 执行失败: {e}")
-        return f"[ERROR] 保存策略失败: {str(e)}"
+def backtest_strategy(prices_csv: str, weights_csv: str | None = None,
+                      symbol: str | None = None, short_period: int = 5, long_period: int = 20,
+                      commission_rate: float = 0.0003, slippage: float = 0.001) -> dict:
+    """Run daily long-only target-weight research and save report, returns, exposure and data hashes.
+
+    CSVs are inside the workspace, with date and instrument columns. For QMT OHLCV
+    supply symbol. Supply exported weights from an existing strategy, or omit
+    weights_csv for the MA example. Signals lag one bar. This is a theoretical
+    research backtest, with no lot, exchange fill or futures margin model.
+    """
+    return run_backtest(prices_csv, weights_csv, symbol, short_period, long_period, commission_rate, slippage)
+
+
+@mcp.tool(annotations={'destructiveHint': True})
+def place_order(symbol: str, quantity: int, price: float, direction: str = 'BUY') -> dict:
+    """Submit a limit order to the configured paper or explicitly confirmed QMT simulation account.
+
+    Default is local persistent paper trading using fresh QMT quotes. Equity T+1,
+    cash, lot and position limits apply. No live-money trading mode is available.
+    A broker submission acknowledgement does not mean the order has filled.
+    """
+    return trading_tool.place_order(symbol, quantity, price, direction)
+
+
+@mcp.tool(annotations={'destructiveHint': True})
+def cancel_order(order_id: str) -> dict:
+    """Cancel a pending paper order or request cancellation in the configured QMT simulation account."""
+    return trading_tool.cancel_order(order_id)
+
 
 @mcp.tool()
-def generate_ma_strategy(symbol: str = "000001.SZ", short_period: int = 5, long_period: int = 20,
-                         strategy_name: str | None = None) -> str:
-    """生成并保存双均线策略示例"""
-    try:
-        logger.info("MCP调用: generate_ma_strategy")
-        return qmt_tool.generate_ma_strategy(symbol, short_period, long_period, strategy_name)
-    except Exception as e:
-        logger.error(f"generate_ma_strategy 执行失败: {e}")
-        return f"[ERROR] 生成策略失败: {str(e)}"
+def get_account() -> dict:
+    """Query cash, positions and recent orders; lazily creates a paper ledger and expires old DAY orders."""
+    return trading_tool.snapshot()
+
+
+@mcp.tool(annotations={'destructiveHint': True})
+def match_paper_orders() -> dict:
+    """Explicitly poll fresh QMT quotes and attempt pending paper fills. No background order scheduler."""
+    if config.trading.mode != 'paper':
+        raise ValueError('This tool is only available in paper mode')
+    return {'orders': trading_tool.paper.match_pending()}
+
+
+@mcp.tool()
+def save_qmt_strategy(strategy_name: str, code: str) -> dict:
+    """Save Python source in the quant workspace without overwriting or executing existing strategies."""
+    return qmt_tool.save_strategy(strategy_name, code)
+
+
+@mcp.tool()
+def generate_ma_strategy(symbol: str = '000001.SZ', short_period: int = 5,
+                         long_period: int = 20, strategy_name: str | None = None) -> dict:
+    """Save a local research MA generate_weights(prices) adapter; it does not register a native QMT strategy."""
+    return qmt_tool.generate_ma_strategy(symbol, short_period, long_period, strategy_name)
+
 
 def main():
-    """主函数"""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--transport', choices=['stdio', 'sse', 'http'])
+    parser.add_argument('--doctor', action='store_true')
+    parser.add_argument('--offline', action='store_true', help='Skip QMT connectivity check with --doctor')
+    parser.add_argument('--backtest', metavar='PRICES_CSV')
+    parser.add_argument('--weights', metavar='WEIGHTS_CSV')
+    parser.add_argument('--symbol')
+    parser.add_argument('--account', action='store_true')
+    parser.add_argument('--quote', metavar='SYMBOL', help='Read a real QMT quote without submitting an order')
+    arguments = parser.parse_args()
+    log_dir = PROJECT_ROOT / 'logs'
+    log_dir.mkdir(exist_ok=True)
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s %(message)s',
+                        handlers=[logging.FileHandler(log_dir / 'quantmcp.log', encoding='utf-8'), logging.StreamHandler(sys.stderr)])
     try:
-        # 初始化系统
-        init_system()
-        
-        # 启动信息
-        logger.info("[INFO] QuantMCP服务器启动信息:")
-        logger.info(f"   * 服务地址: http://{config.server.host}:{config.server.port}")
-        logger.info(f"   * 传输方式: {config.server.transport.upper()}")
-        logger.info(f"   * XTQuant状态: {'已连接' if xt_client.is_connected() else '未连接'}")
-        logger.info("   * 架构版本: 模块化架构 v2.0")
-        
-        # 启动SSE服务器
-        logger.info(f"[START] QuantMCP Server starting on http://{config.server.host}:{config.server.port}")
-        
-        # 使用FastMCP 2.0的SSE传输方式运行
-        mcp.run(
-            transport=config.server.transport,
-            host=config.server.host,
-            port=config.server.port
-        )
-        
-    except KeyboardInterrupt:
-        logger.info("[STOP] 用户中断，服务器正在关闭...")
-    except Exception as e:
-        logger.error(f"[ERROR] 服务器错误: {e}")
-        logger.error(traceback.format_exc())
-        raise
+        if arguments.doctor:
+            print(json.dumps(doctor(not arguments.offline), ensure_ascii=False, indent=2))
+        elif arguments.backtest:
+            print(json.dumps(run_backtest(arguments.backtest, arguments.weights, arguments.symbol), ensure_ascii=False, indent=2))
+        elif arguments.account:
+            print(json.dumps(trading_tool.snapshot(), ensure_ascii=False, indent=2))
+        elif arguments.quote:
+            print(json.dumps(xt_client.quote(arguments.quote), ensure_ascii=False, indent=2))
+        else:
+            transport = arguments.transport or config.server.transport
+            if transport == 'stdio':
+                isolate_native_stdout()
+            options = {} if transport == 'stdio' else {'host': config.server.host, 'port': config.server.port}
+            mcp.run(transport=transport, show_banner=False, **options)
     finally:
-        # 清理资源
-        try:
-            xt_client.disconnect()
-            logger.info("[OK] 资源清理完成")
-        except:
-            pass
+        trading_tool.close()
+        xt_client.disconnect()
 
-if __name__ == "__main__":
-    main() 
+
+if __name__ == '__main__':
+    main()
