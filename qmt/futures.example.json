@@ -1,0 +1,13 @@
+{
+  "name": "qis_v6_simulation",
+  "workspace": "E:/QuantCode",
+  "qmt_install": "D:/国金QMT交易端模拟",
+  "symbols": ["m2701.DF", "rb2701.SF"],
+  "request_timeout": 30,
+  "broker_enabled": false,
+  "simulation_account": "",
+  "simulation_account_verified": false,
+  "max_order_notional": 100000,
+  "max_margin_ratio": 0.3,
+  "max_quote_age_seconds": 30
+}

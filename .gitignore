@@ -2,6 +2,7 @@
 /logs
 /.venv/
 /config.local.json
+/config.futures.local.json
 /.env
 __pycache__/
 *.pyc

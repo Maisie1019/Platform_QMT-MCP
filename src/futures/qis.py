@@ -5,6 +5,7 @@ weight w, the exposure of leg j is w * phi_j * price_j / sum(phi * price).
 Using w * phi is incorrect when the old and new futures prices differ.
 """
 
+import ast
 from pathlib import Path
 
 import numpy as np
@@ -66,6 +67,12 @@ class QisAdapter:
             raise ValueError('contract exposure does not sum to one')
         return targets
 
+    def target_frame(self):
+        """Return dated contract exposures, excluding the non-tradable base anchor."""
+        frame = self._legs.pivot_table(index='trade_date', columns='symbol',
+                                       values='weight', aggfunc='sum').fillna(0.)
+        return frame.iloc[1:].copy()
+
     def research_returns(self):
         """Reconstruct frictionless close-to-close returns, without claiming fills.
 
@@ -92,6 +99,15 @@ class ResearchDataset:
         self.contracts = pd.read_parquet(self.root / 'data/raw/contracts.parquet')
         if self.contracts['ts_code'].duplicated().any():
             raise ValueError('duplicate contract metadata')
+        # Read the existing unit correction as a literal, without executing the
+        # research config (it creates directories and imports its own src tree).
+        tree = ast.parse((self.root / 'configs/index_config.py').read_text(encoding='utf-8-sig'))
+        corrections = [node for node in tree.body if isinstance(node, ast.AnnAssign)
+                       and isinstance(node.target, ast.Name) and node.target.id == 'VALUE_MULTIPLIER_SCALE']
+        if len(corrections) != 1:
+            raise ValueError('missing explicit quote-unit multiplier corrections')
+        scales = ast.literal_eval(corrections[0].value)
+        self.contracts['multiplier'] *= self.contracts['variety'].map(scales).fillna(1.)
         symbols = set(self.positions['contract1'].dropna()) | set(self.positions['contract2'].dropna())
         frames = []
         fields = ['ts_code', 'trade_date', 'open', 'close', 'pre_close', 'settle', 'vol']
@@ -121,6 +137,15 @@ class ResearchDataset:
             fallback = self.market.pivot(index='trade_date', columns='ts_code', values=field)
             closes = closes.fillna(fallback)
         return closes.ffill()
+
+    def provenance(self):
+        """Fingerprint every consumed data artifact and the unit-rule source."""
+        from ..workspace import file_hash
+
+        paths = [self.processed / 'daily_positions.parquet', self.processed / 'index_level.csv',
+                 self.root / 'data/raw/contracts.parquet', self.root / 'configs/index_config.py']
+        paths.extend(sorted((self.root / 'data/raw').glob('fut_daily_*.parquet')))
+        return {str(path.relative_to(self.root)): file_hash(path) for path in paths}
 
     def parity(self):
         original = pd.read_csv(self.processed / 'index_level.csv', index_col=0, parse_dates=True)
