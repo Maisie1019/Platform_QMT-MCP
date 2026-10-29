@@ -99,8 +99,8 @@ def save_result(config, result, manifest, identity=None):
             for k in ["name", "symbols", "initial_cash", "commission", "min_commission", "slippage"]
         },
         "metrics": clean_json(metrics),
-        "execution": "previous completed daily signal -> next open; raw cash prices; T+1; 100-share lots",
-        "limitations": "No distributions/splits, depth or partial fills; no claim of live profitability.",
+        "execution": "previous completed daily signal -> next open reference; cash/lot/T+1 and volume caps; separate cost debits",
+        "limitations": "Corporate actions require verified source events; daily volume does not prove opening liquidity; no queue model or profitability claim.",
         "execution_contract": {
             "history": "session_open_reference",
             "online": config.get("execution_policy", "current_quote"),
@@ -114,7 +114,7 @@ def save_result(config, result, manifest, identity=None):
         "",
         f"数据来源：{manifest['source']}",
         "",
-        "信号使用此前已完成的日线，次日开盘撮合；费用、滑点、整手、T+1计入。",
+        "信号使用此前完整日线，次日开盘参考价限量模拟；手续费与滑点分别扣除，计入现金、整手与T+1。",
         "",
         "| 指标 | 数值 |",
         "|---|---:|",
@@ -122,7 +122,7 @@ def save_result(config, result, manifest, identity=None):
     lines += [f"| {key} | {value:.6f} |" for key, value in metrics.items() if math.isfinite(value)]
     lines += [
         "",
-        "不复权现金价格；未计分红、拆并份额、盘口深度与部分成交。",
+        "原始现金价格用于成交/估值；公司行为仅按已复核事件处理，未复核则准入阻断；日线容量上限不证明开盘盘口可成交。",
         "示例用于连通性验证，不作策略有效性结论。",
         "",
         "明细：equity.csv / signals.csv / fills.csv / rejected.csv / summary.json。",

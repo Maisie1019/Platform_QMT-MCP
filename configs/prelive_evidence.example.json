@@ -1,0 +1,7 @@
+{
+  "run_identity": "REPLACE_WITH_FROZEN_RUN_IDENTITY",
+  "artifact_identity": "REPLACE_WITH_FINGERPRINT_OF_MANIFEST_ARTIFACTS",
+  "research_review": {"path": "REVIEW_JSON", "sha256": "SHA256"},
+  "paper_observation": {"path": "PAPER_EVIDENCE_JSON", "sha256": "SHA256"},
+  "broker_lifecycle": []
+}

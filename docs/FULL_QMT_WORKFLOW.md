@@ -1,5 +1,7 @@
 # 不使用 MiniQMT 的完整 QMT 工作流
 
+> 2026-10-29 主线已收敛到本项目 `quantqmt/`。实盘前模拟验收、安装、数据迁移、开盘执行窗口及证据要求以 [主线验收手册](PRELIVE_ACCEPTANCE.md) 为准。下文保留原联调过程；旧 paper 账本、旧工具数和当次行情描述不是当前准入状态。新的 QMT 加载器为 `qmt/etf_bootstrap.py`。
+
 本机完整客户端位于 `D:/国金QMT交易端模拟`。本项目现已复用
 `E:/quantcode/_framework/qmt/connection.py` 和 `qmt_bridge.py`，通过完整 QMT 的内置
 Python 接口读行情，再通过本地文件请求/响应交给 MCP。无需启动 MiniQMT。

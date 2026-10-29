@@ -1,0 +1,12 @@
+{
+  "start": "2024-01-02",
+  "end": "2026-10-28",
+  "verdict": "REVIEW_REQUIRED",
+  "reviewed_by": null,
+  "source": {
+    "path": "ACTUAL_VENDOR_ACTIONS_FILE",
+    "sha256": "SHA256"
+  },
+  "events": [],
+  "instrument_rules": null
+}

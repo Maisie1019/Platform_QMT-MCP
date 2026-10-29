@@ -15,6 +15,7 @@ from src.config import PROJECT_ROOT, config
 from src.research import prepare_price_csv, run_backtest
 from src.stdio import isolate_native_stdout
 from src.tools import QMTStrategyTool, TradingTool
+from src.tools.daily_tool import daily_command
 from src.utils.xtquant_client import xt_client
 from src.workspace import list_workspace_files, workspace_path
 
@@ -144,6 +145,8 @@ def place_order(symbol: str, quantity: int, price: float, direction: str = 'BUY'
     cash, lot and position limits apply. No live-money trading mode is available.
     A broker submission acknowledgement does not mean the order has filled.
     """
+    if config.market.backend == 'qmt_bridge' and config.trading.mode == 'paper':
+        raise ValueError('Mainline QMT paper uses rebalance_daily_paper with a sealed snapshot and risk profile; legacy manual ledger is retained for inspection')
     return trading_tool.place_order(symbol, quantity, price, direction)
 
 
@@ -164,6 +167,8 @@ def match_paper_orders() -> dict:
     """Explicitly poll fresh QMT quotes and attempt pending paper fills. No background order scheduler."""
     if config.trading.mode != 'paper':
         raise ValueError('This tool is only available in paper mode')
+    if config.market.backend == 'qmt_bridge':
+        raise ValueError('Mainline QMT matching is handled by rebalance_daily_paper; the legacy ledger is not an acceptance account')
     return {'orders': trading_tool.paper.match_pending()}
 
 
@@ -178,6 +183,41 @@ def generate_ma_strategy(symbol: str = '000001.SZ', short_period: int = 5,
                          long_period: int = 20, strategy_name: str | None = None) -> dict:
     """Save a local research MA generate_weights(prices) adapter; it does not register a native QMT strategy."""
     return qmt_tool.generate_ma_strategy(symbol, short_period, long_period, strategy_name)
+
+
+@mcp.tool()
+def backtest_daily_account(data_dir: str, profile: str | None = None) -> dict:
+    """Mainline daily account replay: sealed QMT snapshot, cash, lots, T+1, liquidity and costs.
+
+    Uses the existing research environment and the shared quantqmt engine. It
+    creates a NEW report; it does not submit orders or change any paper account.
+    """
+    return daily_command('backtest', data=data_dir, profile=profile)
+
+
+@mcp.tool(annotations={'readOnlyHint': True})
+def check_prelive_acceptance(run_dir: str, evidence_path: str | None = None) -> dict:
+    """Check bound data/code, fills, cash/holdings, research and runtime evidence.
+
+    Missing or inconsistent evidence blocks acceptance. This never enables live trading.
+    """
+    return daily_command('acceptance', run=run_dir, evidence=evidence_path)
+
+
+@mcp.tool()
+def check_daily_connectivity() -> dict:
+    """Save real read-only QMT bridge/calendar/quote/history/metadata checks; never send orders."""
+    return daily_command('connectivity')
+
+
+@mcp.tool(annotations={'destructiveHint': True})
+def rebalance_daily_paper(data_dir: str, profile: str) -> dict:
+    """Run one constrained LOCAL paper rebalance; no broker order is submitted.
+
+    Requires a reviewed sealed snapshot, explicit risk profile, fresh quotes
+    and the configured execution window. Uses the mainline versioned account.
+    """
+    return daily_command('paper', data=data_dir, profile=profile)
 
 
 def main():

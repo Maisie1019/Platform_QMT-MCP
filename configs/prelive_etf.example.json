@@ -1,0 +1,42 @@
+{
+  "name": "qmt_etf_acceptance",
+  "strategy_factory": "_framework.qmt.strategies:create_strategy",
+  "execution_policy": "session_open_reference",
+  "max_participation": 0.1,
+  "volume_multiplier": 100,
+  "min_paper_sessions": 20,
+  "risk_limits": {
+    "max_position_weight": null,
+    "max_daily_loss": null,
+    "max_drawdown": null,
+    "max_daily_turnover": null
+  },
+  "acceptance_thresholds": {
+    "min_oos_sessions": null,
+    "min_oos_sharpe": null,
+    "max_oos_drawdown": null
+  },
+  "instrument_rules": {
+    "510300.SH": {
+      "asset_class": "stock_etf",
+      "lot_size": 100,
+      "price_tick": 0.001,
+      "t_plus": 1,
+      "volume_multiplier": 100
+    },
+    "510500.SH": {
+      "asset_class": "stock_etf",
+      "lot_size": 100,
+      "price_tick": 0.001,
+      "t_plus": 1,
+      "volume_multiplier": 100
+    },
+    "159915.SZ": {
+      "asset_class": "stock_etf",
+      "lot_size": 100,
+      "price_tick": 0.001,
+      "t_plus": 1,
+      "volume_multiplier": 100
+    }
+  }
+}
