@@ -282,6 +282,21 @@ def paper(config, args):
 
 
 def broker(config, args):
+    if args.submit:
+        from .acceptance import evaluate_run
+        from .risk import check_limits
+
+        if not getattr(args, "run", None) or not getattr(args, "data", None):
+            raise ValueError(
+                "Strategy broker submission requires --run acceptance and --data sealed snapshot"
+            )
+        if not evaluate_run(args.run, getattr(args, "evidence", None)).get("eligible"):
+            raise ValueError("Prelive acceptance is blocked; strategy batch submission refused")
+        check_limits(config.get("risk_limits", {}))
+        frozen = json.loads((Path(args.run) / "manifest.json").read_text(encoding="utf-8-sig"))
+        current = run_identity(config, strategy(config), {})
+        if current["deployment_identity"] != frozen["deployment_identity"]:
+            raise ValueError("Broker profile differs from the accepted deployment identity")
     client = BridgeClient(config)
     fingerprint = hashlib.sha256(config["name"].encode()).hexdigest()[:10]
     identity = "etf_" + now().strftime("%Y%m%d") + "_" + fingerprint
@@ -290,6 +305,21 @@ def broker(config, args):
         show(json.loads(previous.read_text(encoding="utf-8-sig")))
         return
     weights, marks = live_inputs(config, client)
+    if args.submit:
+        from .connection import load_history
+        from .market import signal_matrix
+
+        bars, snapshot_manifest = load_history(args.data, config["symbols"])
+        if snapshot_manifest.get(
+            "corporate_actions_status"
+        ) != "verified" or not snapshot_manifest.get("trading_dates"):
+            raise ValueError("Broker strategy requires a reviewed snapshot and trading calendar")
+        expected = client.previous_session((now() - pd.Timedelta(days=1)).strftime("%Y-%m-%d"))
+        if any(frame.index[-1] != expected for frame in bars.values()):
+            raise ValueError("Broker snapshot is missing the latest completed session")
+        weights = completed_weights(
+            strategy(config), signal_matrix(bars, snapshot_manifest.get("corporate_actions", []))
+        )
     snapshot = client.account()
     positions, available = {}, {}
     for p in snapshot["positions"]:
@@ -302,6 +332,10 @@ def broker(config, args):
         available[symbol] = int(p["m_nCanUseVolume"])
     portfolio = Portfolio(snapshot["cash"], positions, available)
     orders = plan_orders(weights, marks, portfolio, use_sale_proceeds=False, **costs(config))
+    if args.submit:
+        from .risk import validate_orders
+
+        validate_orders(weights, orders, portfolio.equity(marks), config["risk_limits"])
     plan = {
         "id": identity,
         "created": now().isoformat(),
