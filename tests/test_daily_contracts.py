@@ -1,5 +1,6 @@
 """Account/data contracts for the shared daily engine; fixtures never call QMT."""
 
+import importlib
 import json
 import sys
 from pathlib import Path
@@ -7,10 +8,12 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-
 PROJECT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT))
-from quantqmt import connection, engine, market, storage
+connection = importlib.import_module("quantqmt.connection")
+engine = importlib.import_module("quantqmt.engine")
+market = importlib.import_module("quantqmt.market")
+storage = importlib.import_module("quantqmt.storage")
 
 SYMBOL = "510300.SH"
 
@@ -115,9 +118,7 @@ def test_history_rejects_dates_outside_manifest_even_when_csv_unchanged(tmp_path
 def test_same_day_identical_paper_input_is_idempotent_after_reopen(tmp_path):
     path = tmp_path / "paper.sqlite"
     store = storage.PaperStore(path, 10000)
-    store.rebalance(
-        "2024-01-02", {SYMBOL: 0.1}, {SYMBOL: 3.0}, commission=0, min_commission=0
-    )
+    store.rebalance("2024-01-02", {SYMBOL: 0.1}, {SYMBOL: 3.0}, commission=0, min_commission=0)
     before = store.load()
 
     reopened = storage.PaperStore(path, 10000)
@@ -131,16 +132,12 @@ def test_same_day_identical_paper_input_is_idempotent_after_reopen(tmp_path):
 @pytest.mark.parametrize("changed", ["weights", "marks", "costs"])
 def test_same_day_changed_paper_input_is_a_conflict_not_a_silent_noop(tmp_path, changed):
     store = storage.PaperStore(tmp_path / "paper.sqlite", 10000)
-    store.rebalance(
-        "2024-01-02", {SYMBOL: 0.1}, {SYMBOL: 3.0}, commission=0, min_commission=0
-    )
+    store.rebalance("2024-01-02", {SYMBOL: 0.1}, {SYMBOL: 3.0}, commission=0, min_commission=0)
     before = store.load()
     weights = {SYMBOL: 0.9 if changed == "weights" else 0.1}
     marks = {SYMBOL: 3.1 if changed == "marks" else 3.0}
     commission = 0.0003 if changed == "costs" else 0
 
     with pytest.raises(ValueError, match="(?i)conflict"):
-        store.rebalance(
-            "2024-01-02", weights, marks, commission=commission, min_commission=0
-        )
+        store.rebalance("2024-01-02", weights, marks, commission=commission, min_commission=0)
     assert store.load() == before

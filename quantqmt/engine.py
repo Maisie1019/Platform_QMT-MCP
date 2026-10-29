@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import math
 from dataclasses import dataclass, field
 
 import pandas as pd
 
-from .market import close_matrix, completed_weights
+from .actions import apply_actions
+from .execution import execute_orders
+from .market import close_matrix, completed_weights, signal_matrix
 
 
 @dataclass
@@ -16,6 +19,8 @@ class Portfolio:
     positions: dict[str, int] = field(default_factory=dict)
     available: dict[str, int] = field(default_factory=dict)
     day: str = ""
+    entitlements: dict = field(default_factory=dict)
+    paid_actions: list = field(default_factory=list)
 
     def settle(self, day: str):
         if day != self.day:
@@ -25,7 +30,14 @@ class Portfolio:
             self.day = day
 
     def equity(self, prices):
-        return self.cash + sum(q * prices[s] for s, q in self.positions.items())
+        return (
+            self.cash
+            + sum(q * prices[s] for s, q in self.positions.items())
+            + sum(c["receivable"] for c in self.entitlements.values())
+        )
+
+    def corporate_actions(self, events, day, phase):
+        apply_actions(self, events, day, phase)
 
     def fill(self, orders, day, commission=0.0003, min_commission=5.0):
         self.settle(day)
@@ -47,6 +59,8 @@ class Portfolio:
             elif order["side"] == "SELL":
                 if qty > self.available.get(symbol, 0):
                     raise ValueError("Insufficient settled shares (T+1)")
+                if self.cash + value - fee - slippage_cost < -1e-8:
+                    raise ValueError("Sale fees exceed available cash and proceeds")
                 self.cash += value - fee - slippage_cost
                 self.positions[symbol] -= qty
                 self.available[symbol] -= qty
@@ -95,7 +109,8 @@ def plan_orders(
                 qty = min(qty, portfolio.available.get(s, 0)) // 100 * 100
             else:
                 affordable = (
-                    int(max(0, cash - min_commission) / (price * (1 + commission + slippage)) / 100) * 100
+                    int(max(0, cash - min_commission) / (price * (1 + commission + slippage)) / 100)
+                    * 100
                 )
                 qty = min(qty, affordable)
             if qty == 0:
@@ -109,8 +124,15 @@ def plan_orders(
                 cash -= value + fee + slippage_cost
             elif use_sale_proceeds:
                 cash += value - fee - slippage_cost
-            orders.append({"symbol": s, "side": side, "quantity": qty, "price": price,
-                           "slippage_cost": slippage_cost})
+            orders.append(
+                {
+                    "symbol": s,
+                    "side": side,
+                    "quantity": qty,
+                    "price": price,
+                    "slippage_cost": slippage_cost,
+                }
+            )
     return orders
 
 
@@ -125,10 +147,16 @@ def replay(
     max_participation=0.1,
     volume_multiplier=100,
     use_sale_proceeds=False,
+    corporate_actions=None,
 ):
-    if not 0 < max_participation <= 1 or not math.isfinite(volume_multiplier) or volume_multiplier <= 0:
+    if (
+        not 0 < max_participation <= 1
+        or not math.isfinite(volume_multiplier)
+        or volume_multiplier <= 0
+    ):
         raise ValueError("Invalid participation/volume units")
     prices = close_matrix(bars)
+    signals_prices = signal_matrix(bars, corporate_actions or [])
     if len(prices) < 3:
         raise ValueError("Need at least three daily bars")
     portfolio = Portfolio(initial_cash)
@@ -136,48 +164,65 @@ def replay(
     for i, date in enumerate(prices.index):
         day = date.strftime("%Y-%m-%d")
         portfolio.settle(day)
+        before_actions = portfolio.cash
+        portfolio.corporate_actions(corporate_actions or [], day, "open")
+        action_cashflow = portfolio.cash - before_actions
         if i >= 2:
             # Prefix-only strategy evaluation: never expose today's bar to the signal.
-            weights = completed_weights(strategy, prices.iloc[:i])
+            weights = completed_weights(strategy, signals_prices.iloc[:i])
             signals.append(dict(weights, date=prices.index[i - 1]))
             opens = {s: float(b.loc[date, "open"]) for s, b in bars.items()}
             orders = plan_orders(
-                weights, opens, portfolio, commission, min_commission, slippage, max_order_value,
+                weights,
+                opens,
+                portfolio,
+                commission,
+                min_commission,
+                slippage,
+                max_order_value,
                 use_sale_proceeds=use_sale_proceeds,
             )
-            executable = []
+            liquidity = {}
             for order in orders:
                 s = order["symbol"]
                 bar = bars[s].loc[date]
                 # A daily volume cap is an upper bound, not proof of opening-auction liquidity.
                 reference_volume = min(float(bar["volume"]), float(bars[s].iloc[i - 1]["volume"]))
                 cap = int(reference_volume * volume_multiplier * max_participation / 100) * 100
-                blocked = cap == 0 or (
-                    order["side"] == "BUY" and "up_limit" in bar and order["price"] >= bar["up_limit"]
-                ) or (
-                    order["side"] == "SELL" and "down_limit" in bar and order["price"] <= bar["down_limit"]
+                blocked = (
+                    cap == 0
+                    or (
+                        order["side"] == "BUY"
+                        and "up_limit" in bar
+                        and order["price"] >= bar["up_limit"]
+                    )
+                    or (
+                        order["side"] == "SELL"
+                        and "down_limit" in bar
+                        and order["price"] <= bar["down_limit"]
+                    )
                 )
                 if blocked:
-                    rejected.append(dict(order, date=day, reason="no_volume_or_locked_limit"))
-                else:
-                    quantity = min(order["quantity"], cap)
-                    if quantity < order["quantity"]:
-                        rejected.append(dict(order, quantity=order["quantity"] - quantity,
-                                             date=day, reason="participation_remainder"))
-                    executable.append(dict(order, quantity=quantity,
-                                           slippage_cost=quantity * order["price"] * slippage))
-            # Re-plan affordability after a blocked sale; never borrow its hypothetical proceeds.
-            for order in executable:
-                fee = max(min_commission, order["quantity"] * order["price"] * commission)
-                if (
-                    order["side"] == "BUY"
-                    and order["quantity"] * order["price"] + fee + order["slippage_cost"] > portfolio.cash
-                ):
-                    rejected.append(dict(order, date=day, reason="cash_after_blocked_sale"))
-                    continue
-                fills.extend(portfolio.fill([order], day, commission, min_commission))
+                    cap = 0
+                liquidity[s] = cap
+            actual, remainder = execute_orders(
+                portfolio, orders, day, commission, min_commission, slippage, liquidity
+            )
+            fills.extend(actual)
+            rejected.extend(remainder)
         marked = prices.loc[date].to_dict()
-        records.append({"date": date, "cash": portfolio.cash, "equity": portfolio.equity(marked)})
+        portfolio.corporate_actions(corporate_actions or [], day, "close")
+        records.append(
+            {
+                "date": date,
+                "cash": portfolio.cash,
+                "equity": portfolio.equity(marked),
+                "positions": json.dumps(portfolio.positions, sort_keys=True),
+                "marks": json.dumps(marked, sort_keys=True),
+                "receivables": sum(c["receivable"] for c in portfolio.entitlements.values()),
+                "action_cashflow": action_cashflow,
+            }
+        )
     equity = pd.DataFrame(records).set_index("date")
     equity["returns"] = equity["equity"].pct_change(fill_method=None).fillna(0)
     return {

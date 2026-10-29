@@ -48,6 +48,25 @@ def close_matrix(bars: dict[str, pd.DataFrame]) -> pd.DataFrame:
     return prices
 
 
+def signal_matrix(bars, actions):
+    """Total-return signal view; raw cash prices remain execution/valuation inputs."""
+    prices = close_matrix(bars)
+    returns = prices.pct_change(fill_method=None)
+    seen = set()
+    for event in actions:
+        symbol, day = event["symbol"], pd.Timestamp(event["ex_date"])
+        if (symbol, day) in seen:
+            raise ValueError("Multiple same-day actions need an explicit combined factor")
+        seen.add((symbol, day))
+        if day not in prices.index or prices.index.get_loc(day) == 0:
+            continue
+        previous = prices[symbol].shift(1).loc[day]
+        returns.loc[day, symbol] = (
+            prices.loc[day, symbol] * event.get("split_factor", 1) + event.get("cash_per_share", 0)
+        ) / previous - 1
+    return (1 + returns.fillna(0)).cumprod().mul(prices.iloc[0], axis=1)
+
+
 def completed_weights(strategy, prices: pd.DataFrame) -> dict[str, float]:
     returns = prices.pct_change(fill_method=None).dropna()
     if returns.empty:
@@ -57,6 +76,8 @@ def completed_weights(strategy, prices: pd.DataFrame) -> dict[str, float]:
         raise ValueError("Strategy must return a nonempty target-weight DataFrame")
     if set(weights.columns) != set(prices.columns) or weights.index.has_duplicates:
         raise ValueError("Strategy weight columns/dates do not match the data contract")
+    if not weights.index.isin(returns.index).all():
+        raise ValueError("Strategy weight dates violate the available-history contract")
     row = weights.reindex(returns.index).ffill().iloc[-1]
     return row.to_dict()
 

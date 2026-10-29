@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 
 def validation_order(config, symbol, quote, cash, *, now):
@@ -29,9 +29,17 @@ def _symbol(record):
 
 def reconcile_orders(request, response, snapshot):
     """Only matching deal records establish fills; dispatch return never does."""
+    for row in snapshot["orders"] + snapshot["deals"]:
+        explicit_account = row.get("m_strAccountID")
+        if (
+            explicit_account
+            and request.get("account")
+            and str(explicit_account) != str(request["account"])
+        ):
+            raise ValueError("Broker order/deal account conflicts with the requested account")
     expected_day = ""
     if request.get("created"):
-        stamp = datetime.fromtimestamp(float(request["created"]), timezone.utc) + timedelta(hours=8)
+        stamp = datetime.fromtimestamp(float(request["created"]), UTC) + timedelta(hours=8)
         expected_day = stamp.strftime("%Y%m%d")
     results = []
     for number, planned in enumerate(request["orders"]):

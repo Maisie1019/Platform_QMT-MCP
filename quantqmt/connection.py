@@ -19,11 +19,17 @@ WORKSPACE = Path(os.environ.get("QUANTQMT_WORKSPACE", "E:/quantcode")).resolve()
 CONFIG_PATH = WORKSPACE / "_framework/configs/qmt.json"
 
 
-def read_config():
+def read_config(profile=None):
     config = json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig"))
     local = CONFIG_PATH.with_name("qmt.local.json")
     if local.exists():
         config.update(json.loads(local.read_text(encoding="utf-8-sig")))
+    if profile:
+        # Profiles configure research identity/risk; private account settings stay local.
+        override = json.loads(Path(profile).read_text(encoding="utf-8-sig"))
+        if {"broker_enabled", "simulation_account", "qmt_install", "workspace"} & set(override):
+            raise ValueError("Research profiles cannot change broker/account/workspace settings")
+        config.update(override)
     if not re.fullmatch(r"[\w-]{1,80}", config["name"]):
         raise ValueError("name must be a simple strategy name, not a path")
     if not config["symbols"] or len(set(config["symbols"])) != len(config["symbols"]):
@@ -79,7 +85,9 @@ class BridgeClient:
             elif stage == "loaded":
                 result["reason"] = "Bridge source loaded; QMT has not called init yet"
             elif stage in ("initializing", "waiting_for_timer"):
-                result["reason"] = "QMT model initialized; waiting for timer callback (Run, not Backtest)"
+                result["reason"] = (
+                    "QMT model initialized; waiting for timer callback (Run, not Backtest)"
+                )
         return result
 
     def request(self, action, request_id=None, **payload):
@@ -133,6 +141,15 @@ class BridgeClient:
             raise ValueError("QMT returned no previous trading session")
         return session_date(dates[-1])
 
+    def calendar(self, start, end):
+        dates = self.request(
+            "calendar", start=start.replace("-", ""), end=end.replace("-", ""), count=-1
+        )["data"]
+        return [session_date(d).strftime("%Y-%m-%d") for d in dates]
+
+    def metadata(self, symbols):
+        return self.request("metadata", symbols=symbols)["data"]
+
     def quotes(self, symbols):
         return self.request("quotes", symbols=symbols)["data"]
 
@@ -169,6 +186,14 @@ class XtDataClient:
             raise ValueError("QMT returned no previous trading session")
         return session_date(dates[-1])
 
+    def calendar(self, start, end):
+        return [
+            session_date(d).strftime("%Y-%m-%d")
+            for d in self.xtdata.get_trading_dates(
+                "SH", start_time=start.replace("-", ""), end_time=end.replace("-", "")
+            )
+        ]
+
     def quotes(self, symbols):
         return self.xtdata.get_full_tick(symbols)
 
@@ -181,7 +206,7 @@ def data_client(config):
     raise ValueError("backend must be bridge or xtquant")
 
 
-def save_history(config, bars, start, end, source):
+def save_history(config, bars, start, end, source, *, trading_dates=None, actions=None):
     folder = (
         Path(config["workspace"])
         / "_framework/data/raw/qmt"
@@ -204,14 +229,30 @@ def save_history(config, bars, start, end, source):
             "schema_version": 2,
             "sha256": {s: file_hash(folder / (s + ".csv")) for s in bars},
             "corporate_actions_status": "unverified",
+            "trading_dates": trading_dates,
+            "corporate_actions": actions or [],
+            "directory": str(folder.resolve()),
         },
     )
     return folder
 
 
 def load_history(folder, symbols):
-    folder = Path(folder)
+    folder = Path(folder).resolve()
     manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8-sig"))
+    if manifest.get("corporate_actions_status") == "verified":
+        from .evidence import reference
+
+        review = json.loads(reference(manifest["actions_review"]).read_text(encoding="utf-8-sig"))
+        reference(review["source"])
+        if (
+            review.get("verdict") != "APPROVE"
+            or not review.get("reviewed_by")
+            or review.get("events") != manifest.get("corporate_actions")
+            or review["start"] > manifest["start"]
+            or review["end"] < manifest["end"]
+        ):
+            raise ValueError("Corporate-action review identity/coverage conflict")
     if set(symbols) != set(manifest["symbols"]):
         raise ValueError("History manifest symbols do not match the requested universe")
     hashes = manifest.get("sha256", {})
@@ -219,16 +260,48 @@ def load_history(folder, symbols):
         raise ValueError("Legacy history has no integrity hashes; import it into a new snapshot")
     bars = {}
     for s in symbols:
+        if not re.fullmatch(r"\d{6}\.(SH|SZ|BJ)", s):
+            raise ValueError("Invalid history instrument identity")
         path = folder / (s + ".csv")
+        if path.resolve().parent != folder:
+            raise ValueError("History path escapes snapshot")
         if hashes.get(s) != file_hash(path):
             raise ValueError(f"{s}: history content hash mismatch")
         frame = normalize_bars(pd.read_csv(path), s)
-        if (frame.index.min() < pd.Timestamp(manifest["start"]) or
-                frame.index.max() > pd.Timestamp(manifest["end"]) or
-                len(frame) != manifest["rows"][s]):
+        if (
+            frame.index.min() < pd.Timestamp(manifest["start"])
+            or frame.index.max() > pd.Timestamp(manifest["end"])
+            or len(frame) != manifest["rows"][s]
+        ):
             raise ValueError(f"{s}: history date range/rows violate manifest")
         expected = manifest.get("trading_dates")
         if expected is not None and list(frame.index.strftime("%Y-%m-%d")) != expected:
             raise ValueError(f"{s}: history does not match the declared trading calendar")
         bars[s] = frame
     return bars, manifest
+
+
+def import_history(config, folder):
+    """Seal a NEW copy of a legacy snapshot; never certify or change its source."""
+    folder = Path(folder).resolve()
+    old = json.loads((folder / "manifest.json").read_text(encoding="utf-8-sig"))
+    symbols = old["symbols"]
+    if set(symbols) != set(config["symbols"]):
+        raise ValueError("Legacy history universe differs from configured strategy")
+    bars = {s: normalize_bars(pd.read_csv(folder / (s + ".csv")), s) for s in symbols}
+    for s, frame in bars.items():
+        if frame.index.min() < pd.Timestamp(old["start"]) or frame.index.max() > pd.Timestamp(
+            old["end"]
+        ):
+            raise ValueError("Legacy history violates its declared date range")
+        if len(frame) != old["rows"][s]:
+            raise ValueError("Legacy history row count mismatch")
+    output = save_history(config, bars, old["start"], old["end"], old["source"])
+    path = output / "manifest.json"
+    current = json.loads(path.read_text(encoding="utf-8"))
+    current["imported_from"] = {
+        "directory": str(folder),
+        "manifest_sha256": file_hash(folder / "manifest.json"),
+    }
+    atomic_json(path, current)
+    return output

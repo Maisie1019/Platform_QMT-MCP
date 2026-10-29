@@ -13,17 +13,15 @@ class QMTBridgeMarket:
 
     def client(self):
         root = Path(config.workspace.root).resolve()
-        expected = root / '_framework/qmt/connection.py'
+        expected = root / '_framework/configs/qmt.json'
         if not expected.is_file():
             raise FileNotFoundError('Full QMT bridge module missing: ' + str(expected))
         if self._module is None:
             sys.path.insert(0, str(root))
             try:
-                module = importlib.import_module('_framework.qmt.connection')
+                module = importlib.import_module('quantqmt.connection')
             finally:
                 sys.path.remove(str(root))
-            if Path(module.__file__).resolve() != expected.resolve():
-                raise ImportError('A different _framework.qmt module is already loaded')
             self._module = module
         settings = self._module.read_config()
         if Path(settings['workspace']).resolve() != root:

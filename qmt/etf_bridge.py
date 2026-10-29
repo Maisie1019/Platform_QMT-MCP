@@ -21,6 +21,7 @@ WORKSPACE = "E:/quantcode"
 ROOT = WORKSPACE + "/_framework/logs/qmt"
 CONFIG = {}
 BUSY = False
+BRIDGE_VERSION = "20261029.1"
 
 
 def _read_config():
@@ -269,10 +270,6 @@ def _ledger():
             "Existing legacy bridge.sqlite ledger needs explicit migration; preserve it"
         )
     with open(ROOT + "/bridge.lock", "a+b") as lock:
-        lock.seek(0, os.SEEK_END)
-        if lock.tell() == 0:
-            lock.write(b"0")
-            lock.flush()
         deadline = time.monotonic() + 5
         while True:
             lock.seek(0)
@@ -284,6 +281,12 @@ def _ledger():
                     raise RuntimeError("Another QMT bridge holds the request ledger lock") from None
                 time.sleep(0.05)
         try:
+            # Windows permits a byte-range lock beyond EOF. Seed only AFTER locking:
+            # writing the initial byte before acquiring the lock races another model.
+            lock.seek(0, os.SEEK_END)
+            if lock.tell() == 0:
+                lock.write(b"0")
+                lock.flush()
             path = ROOT + "/bridge_ledger.json"
             if os.path.exists(path):
                 with open(path, encoding="utf-8-sig") as stream:
@@ -319,8 +322,22 @@ def process_request(request, context):
                 end = request["end"]
                 if not re.match(r"^\d{8}$", end):
                     raise ValueError("Invalid calendar end date")
-                dates = context.get_trading_dates(CONFIG["symbols"][0], "", end, 1, "1d")
+                start = request.get("start", "")
+                if start and not re.match(r"^\d{8}$", start):
+                    raise ValueError("Invalid calendar start date")
+                count = -1 if start else 1
+                dates = context.get_trading_dates(CONFIG["symbols"][0], start, end, count, "1d")
                 response["data"] = [str(date) for date in dates]
+            elif action == "metadata":
+                _symbols(request["symbols"])
+                response["data"] = {}
+                for symbol in request["symbols"]:
+                    item = {"instrument": context.get_instrument_detail(symbol)}
+                    try:
+                        item["dividend_factors"] = context.get_divid_factors(symbol)
+                    except Exception as error:
+                        item["dividend_factors_error"] = str(error)
+                    response["data"][symbol] = item
             elif action == "quotes":
                 response["data"] = _quotes(context, request["symbols"])
             elif action == "account":
@@ -384,6 +401,7 @@ def poll(context):
                 "model_bound": bool(_bound_account()),
                 "simulation_runtime": _runtime_verified(),
                 "broker_enabled": CONFIG.get("broker_enabled", False),
+                "bridge_version": BRIDGE_VERSION,
             },
         )
         _startup("running")

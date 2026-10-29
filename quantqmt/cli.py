@@ -23,13 +23,13 @@ from .connection import (
     BridgeClient,
     atomic_json,
     data_client,
-    load_history,
-    read_config,
+    import_history,
     runtime_dir,
     save_history,
 )
 from .engine import Portfolio, plan_orders, replay
 from .market import close_matrix, completed_weights, normalize_bars
+from .provenance import file_hash, run_identity
 from .storage import PaperStore
 
 
@@ -64,8 +64,13 @@ def show(value):
     print(json.dumps(clean_json(value), ensure_ascii=False, indent=2, default=str))
 
 
-def save_result(config, result, manifest):
+def save_result(config, result, manifest, identity=None):
     from _framework.utils.performance import performance_summary
+
+    identity = identity or run_identity(config, strategy(config), manifest)
+    frozen_files = {**identity["code_sha256"], **identity.get("model_artifacts", {})}
+    if any(file_hash(path) != digest for path, digest in frozen_files.items()):
+        raise ValueError("Code changed during the run; rerun from a frozen source version")
 
     folder = (
         WORKSPACE
@@ -82,6 +87,7 @@ def save_result(config, result, manifest):
     metrics["max_drawdown"] = float((equity / equity.cummax() - 1).min())
     fills = result["fills"]
     metrics["total_fees"] = float(fills["fee"].sum()) if len(fills) else 0.0
+    metrics["slippage_cost"] = float(fills["slippage_cost"].sum()) if len(fills) else 0.0
     metrics["one_way_turnover"] = (
         float((fills["quantity"] * fills["price"]).sum() / equity.mean()) if len(fills) else 0.0
     )
@@ -95,6 +101,12 @@ def save_result(config, result, manifest):
         "metrics": clean_json(metrics),
         "execution": "previous completed daily signal -> next open; raw cash prices; T+1; 100-share lots",
         "limitations": "No distributions/splits, depth or partial fills; no claim of live profitability.",
+        "execution_contract": {
+            "history": "session_open_reference",
+            "online": config.get("execution_policy", "current_quote"),
+            "actual_window_verified": False,
+        },
+        "run_identity": identity["identity"],
     }
     atomic_json(folder / "summary.json", summary)
     lines = [
@@ -128,6 +140,8 @@ def save_result(config, result, manifest):
     fig.tight_layout()
     fig.savefig(folder / "equity.png", dpi=130)
     plt.close(fig)
+    identity["artifacts"] = {p.name: file_hash(p) for p in folder.iterdir() if p.is_file()}
+    atomic_json(folder / "manifest.json", identity)
     return folder, metrics
 
 
@@ -152,7 +166,14 @@ def demo(config):
             ),
             symbol,
         )
-    result = replay(bars, strategy(config), initial_cash=config["initial_cash"], **costs(config))
+    result = replay(
+        bars,
+        strategy(config),
+        initial_cash=config["initial_cash"],
+        max_participation=config.get("max_participation", 0.1),
+        volume_multiplier=config.get("volume_multiplier", 100),
+        **costs(config),
+    )
     folder, metrics = save_result(
         config, result, {"source": "SYNTHETIC_OFFLINE_DEMO", "seed": 42, "rows": len(dates)}
     )
@@ -190,27 +211,26 @@ def fetch(config, args):
     start, end = args.start or config["start"], args.end or config["end"]
     if pd.Timestamp(start) > pd.Timestamp(end) or pd.Timestamp(end).date() >= now().date():
         raise ValueError("History requires start <= end < today (completed daily bars only)")
-    bars = data_client(config).history(config["symbols"], start, end, download=args.download)
+    client = data_client(config)
+    bars = client.history(config["symbols"], start, end, download=args.download)
     for symbol, frame in bars.items():
         if frame.index.min() < pd.Timestamp(start) or frame.index.max() > pd.Timestamp(end):
             raise ValueError(f"{symbol}: QMT returned bars outside the requested date range")
-    folder = save_history(config, bars, start, end, "QMT_" + config["backend"])
+    calendar = client.calendar(start, end)
+    if not calendar or any(list(b.index.strftime("%Y-%m-%d")) != calendar for b in bars.values()):
+        raise ValueError("QMT history differs from the expected trading calendar")
+    folder = save_history(
+        config, bars, start, end, "QMT_" + config["backend"], trading_dates=calendar
+    )
     show({"data": folder, "rows": {s: len(b) for s, b in bars.items()}})
 
 
 def historical(config, args):
     if not args.data:
         raise ValueError("Use --data with the history folder printed by fetch")
-    bars, manifest = load_history(args.data, config["symbols"])
-    if not manifest["source"].startswith("QMT_"):
-        raise ValueError(
-            "Historical backtest requires a QMT data manifest; use demo for synthetic data"
-        )
-    if any(b.index.max().date() >= now().date() for b in bars.values()):
-        raise ValueError("History contains an incomplete/future trading date")
-    result = replay(bars, strategy(config), initial_cash=config["initial_cash"], **costs(config))
-    folder, metrics = save_result(config, result, manifest)
-    show({"output": folder, "metrics": metrics})
+    from .services import backtest
+
+    show(backtest(args.data, getattr(args, "profile", None)))
 
 
 def live_inputs(config, client):
@@ -235,6 +255,13 @@ def live_inputs(config, client):
                 f"{symbol}: stale/invalid quote; paper/broker execution requires fresh session data"
             )
         marks[symbol] = mark
+    from .execution import reference_prices
+
+    if config.get("execution_policy") == "session_open_reference":
+        from .execution import check_window
+
+        check_window(current, "session_open_reference")
+        marks = reference_prices(quotes, "session_open_reference")
     return completed_weights(strategy(config), prices), marks
 
 
@@ -247,21 +274,11 @@ def session_open():
 
 
 def paper(config, args):
-    if not session_open():
-        raise ValueError(
-            "paper requires a fresh continuous-session quote; offline validation: demo"
-        )
-    client = data_client(config)
-    weights, marks = live_inputs(config, client)
-    root = runtime_dir(config)
-    store = PaperStore(root / ("paper_" + config["name"] + ".sqlite"), config["initial_cash"])
-    result = store.rebalance(now().strftime("%Y-%m-%d"), weights, marks, **costs(config))
-    if result is not None:
-        atomic_json(root / ("paper_" + now().strftime("%Y%m%d") + ".json"), result)
-    show(
-        result
-        or {"message": "本策略今日已完成本地模拟调仓，未重复成交", "account": asdict(store.load())}
-    )
+    from .services import paper as run_paper
+
+    if not args.data:
+        raise ValueError("Mainline paper requires --data with a sealed reviewed snapshot")
+    show(run_paper(args.data, getattr(args, "profile", None)))
 
 
 def broker(config, args):
@@ -399,6 +416,9 @@ def reconcile(config, args):
     atomic_json(root / "account_snapshot.json", snapshot)
     report = reconcile_orders(request, response, snapshot)
     report["queried_at"] = now().isoformat()
+    report["source"] = "QMT_bridge"
+    report["raw"] = {"request": request, "response": response, "snapshot": snapshot}
+    report["run_identity"] = getattr(args, "run_identity", None)
     atomic_json(root / "reconciliations" / (identity + ".json"), report)
     show(report)
 
@@ -448,11 +468,21 @@ def main():
             "reconcile",
             "status",
             "configure-sim",
+            "import-history",
+            "attach-actions",
+            "connectivity",
+            "acceptance",
+            "mark-close",
         ],
     )
     parser.add_argument("--start")
     parser.add_argument("--end")
     parser.add_argument("--data")
+    parser.add_argument("--profile")
+    parser.add_argument("--run")
+    parser.add_argument("--run-identity")
+    parser.add_argument("--evidence")
+    parser.add_argument("--actions-review")
     parser.add_argument("--download", action="store_true")
     parser.add_argument("--submit", action="store_true")
     parser.add_argument("--symbol", help="ETF symbol for the one-lot broker-test")
@@ -462,7 +492,36 @@ def main():
     parser.add_argument("--account-id", help="仅本地保存的券商模拟账号；不输入密码")
     args = parser.parse_args()
     try:
-        config = read_config()
+        from .services import workspace_config
+
+        config = workspace_config(args.profile)
+        if args.command == "acceptance":
+            from .acceptance import evaluate_run
+
+            if not args.run:
+                raise ValueError("acceptance requires --run")
+            result = evaluate_run(args.run, args.evidence)
+            show(result)
+            return 0 if result["eligible"] else 3
+        if args.command == "connectivity":
+            from .services import connectivity
+
+            result = connectivity(args.profile)
+            show(result)
+            return 0 if result["passed"] else 2
+        if args.command == "import-history":
+            show({"data": str(import_history(config, args.data))})
+            return 0
+        if args.command == "attach-actions":
+            from .services import attach_actions
+
+            show({"data": str(attach_actions(config, args.data, args.actions_review))})
+            return 0
+        if args.command == "mark-close":
+            from .services import paper as mark_paper
+
+            show(mark_paper(args.data, args.profile, close=True))
+            return 0
         if args.command == "configure-sim":
             if not args.account_id or not args.account_id.isalnum():
                 raise ValueError("Supply --account-id with your simulation account ID")
