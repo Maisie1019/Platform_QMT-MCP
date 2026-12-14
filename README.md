@@ -255,11 +255,37 @@ QMT 单标的 OHLCV CSV 可通过 `symbol` 指定标的并使用 `close` 列：
 
 完整 QMT 的新入口须复制 **整个** `qmt/futures_bootstrap.py` 到模型编辑器，显式回调加载隔离的期货实现。
 真实 Python 3.6.8 的独立心跳及响应已收到，已自动发现客户端可见期货合约；
-检查的两个合约返回 2025-10-27 旧报价，尚未通过当前行情新鲜度验收。
+2026-10-23 对白银、铝合金、豆粕和螺纹钢的月连续代码与具体月份做了八代码对照，API 均返回 2025-10-27 旧报价。
+窗口统一日期与合约名称中的年份不能证明报价日期；该结果也不能直接代表整个行情界面的状态。
+已修复 `SHFE/SF`、`DCE/DF` 等交易所身份映射误报，新增 `QmtFuturesGateway.inspect_market()` 只读对照接口；
+当前行情新鲜度、实时纸面账户及模拟柜台仍须分别验收。
 探针禁止下单，尚未完成实时纸面账户及期货模拟柜台成交验收，也未把期货交易接入现有 MCP 下单工具。
 详细结果、图表位置、加载排障和待办见 [QIS 迁移验证](docs/qis/VALIDATION.md) 与 [知识库索引](docs/qis/README.md)。
 
 ## 文档与复查
+
+### 研究用行情入口
+
+`read_data.py` 提供独立只读入口，直接复用现有行情适配器。
+可从研究项目当前目录运行；相对输出路径保留在调用者目录。
+当前 `qmt_bridge` 使用本机可正常加载 pandas 的 Python 3.14：
+
+```powershell
+& 'C:/Users/smx00/AppData/Local/Programs/Python/Python314/python.exe' 'E:/tools/qmt-data-api-mcp/read_data.py' check
+& 'C:/Users/smx00/AppData/Local/Programs/Python/Python314/python.exe' 'E:/tools/qmt-data-api-mcp/read_data.py' check --online
+& 'C:/Users/smx00/AppData/Local/Programs/Python/Python314/python.exe' 'E:/tools/qmt-data-api-mcp/read_data.py' history --symbol 510300.SH --start 2026-11-27 --end 2026-11-27 --out data/qmt_sample.csv
+```
+
+`check` 默认只检查本地配置；在线连接成功还需证券/日期样本验证。
+历史读取固定 `download=False`，不会启动终端或下载历史，也不会调用账户、委托、模拟盘或定时任务。
+每次一个显式证券，日期有序且跨度至多 366 天；CSV 与哈希清单拒绝覆盖。
+原配置桥接范围为三只 ETF 的不复权日线，其他频率、证券及衍生品需单独验证。
+`xtquant` 后端需要可加载原生 SDK 的兼容环境，不能用桥接可导入证明其可用。
+
+2026-12-01 本次连接返回不可用，未获得新样本；原生 Python 3.12 环境的 pandas DLL
+加载另受 Windows 系统策略阻止，未更改或绕过策略。历史验收记录保留其原时间含义。
+跨来源入口与本次证据见 [数据源索引](../DATA_SOURCES.md) 和
+[接入报告](../changjiang-data-api-mcp/docs/all-source-routing-report.md)。
 
 - [完整 QMT 工作流：桥接、原生回测及模拟柜台](docs/FULL_QMT_WORKFLOW.md)
 - [接口范围与研究约定](docs/LOCAL_WORKFLOW_SPEC.md)

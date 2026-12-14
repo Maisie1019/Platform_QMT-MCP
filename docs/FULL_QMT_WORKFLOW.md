@@ -77,7 +77,7 @@ with open(_bridge_path, encoding='utf-8-sig') as _bridge_file:
 新建另一个 Python 模型 `QuantCodeNativeMA`，粘贴：
 
 ```python
-_model_path = 'E:/tools/Platform_QMT_AI_MCP/Platform_QMT-MCP/qmt/native_ma_backtest.py'
+_model_path = 'E:/tools/qmt-data-api-mcp/Platform_QMT-MCP/qmt/native_ma_backtest.py'
 with open(_model_path, encoding='utf-8-sig') as _model_file:
     exec(compile(_model_file.read(), _model_path, 'exec'), globals())
 ```

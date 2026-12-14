@@ -99,3 +99,7 @@ class QmtFuturesGateway:
     def probe(self):
         response = self.client.request('futures_probe', symbols=self.settings['symbols'])
         return response['data']
+
+    def inspect_market(self, symbols):
+        """Compare GUI series codes and dated contracts without querying accounts."""
+        return self.client.request('futures_inspect', symbols=symbols)['data']

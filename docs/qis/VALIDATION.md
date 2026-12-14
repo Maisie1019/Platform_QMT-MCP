@@ -1,6 +1,6 @@
 # QIS 迁移验证与中断点
 
-2026-10-22，本机工程验收。原研究保持只读；未向期货柜台下单。
+更新至 2026-10-23。本机工程验收；原研究保持只读，未向期货柜台下单。
 
 ```mermaid
 flowchart LR
@@ -55,11 +55,11 @@ flowchart LR
 - `summary.json` 保存行情文件、信号文件、合约表、单位修正规则及适配代码 SHA256。
 - 静态资产分类为期货；泄漏扫描检查 23 个源文件未报问题。静态结果不能证明数据时间可得性。
 - 源研究既有测试 17 项通过。本仓库用例覆盖名义映射、时间边界、乘数/保证金/盯市、换月隔夜盈亏、无成交量、批次恢复、合约编码、成交身份及 QMT 入口隔离。
-- 本仓库最新 49 项测试通过；该数字是已执行用例数，不代表分支覆盖率 100%。
+- 本仓库最新 59 项测试通过；新增交易所身份和只读月连续对照回归用例。该数字是已执行用例数，不代表分支覆盖率 100%。
 
 ## 完整 QMT 探针的实际状态
 
-14:43:41 用户在新模型 `QISFuturesProbeV2` 看到 `LOADER v2` 和 `PROBE v1`，
+2026-10-22 14:43:41 用户在新模型 `QISFuturesProbeV2` 看到 `LOADER v2` 和 `PROBE v1`，
 随后本机收到 Python 3.6.8 的实时心跳及只读响应，`simulation_runtime=true`、`broker_enabled=false`。
 旧的两行动态加载方法只产生通用入口日志，尚未唯一确定其失败原因。
 
@@ -76,12 +76,12 @@ flowchart LR
 | m2601.DF | 3,133 | 2025-10-27 15:03:47 | 旧快照，不能用于当前撮合 |
 | rb2601.SF | 3,165 | 2025-10-27 15:44:08.500 | 旧快照，不能用于当前撮合 |
 
-当前日期为 **2026-10-22**。以上只证明两个已检查合约可读，不能证明当前期货实时行情可用。
+采样当日为 **2026-10-22**。以上只证明两个已检查合约可读，不能证明当前期货实时行情可用，也不能断言整个行情界面都陈旧。
 它们也不能当作今天可交易的合约。需核对期货行情服务器、连接状态、合约清单更新及模拟数据时间，
 不能把已过期月份换进正式策略白名单来绕过检查。
 原始只读证据在 `logs/qis_migration/futures_probe_discovery.json` 与 `futures_probe_visible_contracts.json`。
 报价可用与报价新鲜分开返回，时间缺失、未来时间、旧快照均不能通过新鲜度检查。
-合约详情身份也存在不匹配，保留原始详情供后续核对，不自动放宽身份验证。
+当时合约详情身份检查失败；其交易所命名误报已修复并在 10 月 23 日重新验证，见下节。
 
 当前从模型编辑器运行，`model_bound=false` 符合该运行方式；
 期货模拟资金账号尚未在新模型的“模型交易”实例中绑定并通过 `FUTURE` 查询验证。
@@ -90,10 +90,54 @@ flowchart LR
 代码层始终拒绝 `submit` 和 `futures_submit`，即使修改配置启用 broker 也不能下单。
 全空合约记录、错身份及无有效乘数/价格跳动不会通过合约核验；单个行情查询失败不能遮蔽账户诊断。
 
+## 2026-10-23：界面代码与 API 对照
+
+用户确认界面的 `2026-10-23` 来自窗口底部或统一交易日期；截图只显示代码、名称和价格。
+例如代码 `ag01` 对应名称 `ag2601`，其中 `2601` 表示交割月份，不能用来认定报价更新到今天。
+`01` 为月连续序列代码，不能直接作为唯一的具体交割合约下单。
+
+21:31:59 用户在新模型 `QISFuturesCompare1023` 看到两个启动标记，本机独立心跳恢复。
+随后 `QmtFuturesGateway.inspect_market()` 同时读取八个代码的原始详情和全推报价：
+
+| 月连续代码 / 具体月份代码 | 两者返回最新价 | 两者报价时间（北京时间） | 具体月份到期日 |
+| --- | ---: | --- | --- |
+| ag01.SF / ag2601.SF | 22,200 | 2025-10-27 15:44:02.500 | 2026-01-15 |
+| ad01.SF / ad2601.SF | 23,200 | 2025-10-27 15:44:02.500 | 2026-01-15 |
+| m01.DF / m2601.DF | 3,133 | 2025-10-27 15:03:47 | 2026-01-15 |
+| rb01.SF / rb2601.SF | 3,165 | 2025-10-27 15:44:08.500 | 2026-01-15 |
+
+每组的原始毫秒时间戳相同；八个新鲜度检查均失败。截图白银最新价为 22,000，
+此次 API 为 22,200，二者并非同一采样时刻，尚不能据此认定 GUI 与 API 使用同一行情源。
+下一项证据是 GUI 同一行分时/逐笔中的日期、时间和价格，而不是再次读取窗口统一日期。
+本次不能通过修改时间戳、延长容忍期或将月连续代码加入策略白名单达到验收。
+
+真实详情的 `ExchangeID` 为 `SHFE` / `DCE`，查询代码后缀则为 `SF` / `DF`。
+原检查直接拼接二者，造成有效身份误报；现按官方市场表规范化，仍拒绝不同月份、不同市场及月连续代码。
+重新执行 `probe()` 后 `instruments_verified=true`、`quotes_available=true`，
+但 `fresh_quotes_verified=false`、`future_account_verified=false`、`dispatch_enabled=false`。
+这里的合约检查仅证明身份、乘数及价格跳动，不证明当前可交易性；详情中的 `IsTrading=true`
+也不能推翻已过期的 `ExpireDate`。后续交易门禁仍须检查生命周期、交易日和会话。
+
+官方说明 `get_full_tick` 读取客户端全推缓存，无需额外订阅；交易中心影响全推通道，行情中心控制单标的订阅。
+因此先对齐代码与报价时钟，再区分通道，不因旧快照盲目增加订阅。
+非交易时间的最新报价超过 30 秒，本就可能不满足当前严格新鲜度门禁；本次接近一年的差异不能用收盘解释。
+
+实际复用：`QMTBridgeMarket` 的文件请求传输、独立期货 mailbox、原始详情读取及既有报价时钟校验。
+只新增最多 12 个期货代码的只读检查；不查询账户、不开放委托、不复制数据框架或回测引擎。
+新增用例的替身只验证接口行为；上述真实 QMT 响应才是本机连接与元数据修复证据，均不证明策略盈利。
+本机原始结果为 `logs/qis_migration/gui_comparison_20261023T213244.json`
+和 `futures_probe_20261023T220546.json`，不随 Git 发布。
+
+本轮测试命令（59 passed）：
+
+```powershell
+.venv/Scripts/python.exe -B -m pytest tests -q -p no:cacheprovider --basetemp logs/pytest-qis-gui-comparison-20261023
+```
+
 ## 加载及排障方法
 
 1. 在 VS Code 打开 `qmt/futures_bootstrap.py`，复制完整内容。
-2. 在 QMT 新建 Python 模型，清空默认代码，粘贴整个文件并保存，点击“运行”。
+2. 在 QMT 新建 Python 模型（本次为 `QISFuturesCompare1023`），清空默认代码，粘贴整个文件并保存，选中该模型点击“运行”。只修改 VS Code 文件不会更新 QMT 内已经保存的加载器。
 3. 预期先出现 `QIS FUTURES LOADER v2`，再出现 `QIS FUTURES PROBE v1 | dispatch DISABLED | mailbox=.../logs/qis_bridge`。
 4. 只出现旧日志：核对当前运行的模型和日志所属模型；不要反复替换两个预设合约来排查入口。
 5. 只有 LOADER：保留随后异常文字，定位文件路径、Python 语法或依赖加载错误。
@@ -110,6 +154,17 @@ flowchart LR
 ```
 
 合约修正后可调用 `QmtFuturesGateway().probe()`。原始响应含账户信息时只能保存到本机忽略目录，公开报告只记录核验状态。
+
+界面月连续代码与具体月份的只读对照，无需绑定账户：
+
+```python
+from src.futures.gateway import QmtFuturesGateway
+
+gateway = QmtFuturesGateway()
+if not gateway.status()['ready']:
+    raise RuntimeError('先运行独立期货加载器并确认心跳')
+result = gateway.inspect_market(['ag01.SF', 'ag2601.SF', 'm01.DF', 'm2601.DF'])
+```
 
 离线复查（需要原研究的 Parquet 数据及研究环境已有的制图依赖）：
 
@@ -129,4 +184,6 @@ E:/QuantCode/.venv-qmt/Scripts/python.exe -B -m src.futures.cli replay --researc
 
 官方依据：[代码规则](https://dict.thinktrader.net/innerApi/variable_convention.html)、
 [合约及行情接口](https://dict.thinktrader.net/innerApi/data_function.html)、
-[模型生命周期和运行方式](https://dict.thinktrader.net/innerApi/system_function.html)。
+[模型生命周期和运行方式](https://dict.thinktrader.net/innerApi/system_function.html)、
+[期货市场名与合约详情示例](https://dict.thinktrader.net/dictionary/future.html)、
+[全推缓存与行情/交易中心](https://dict.thinktrader.net/innerApi/question_answer.html)。

@@ -9,6 +9,20 @@
 
 ## Skills 索引
 
+规范来源为 `E:/Skills`，入口是
+[`skill-router`](E:/Skills/00_skill_router/agent-playbook/skills/skill-router/SKILL.md)，
+按 `SKILL_REGISTRY.md` 与 `SKILL_LIST.md` 解析；客户端发现目录不作为另一套规范来源。
+当前阶段是 QMT 运行排障与行情数据核验，本轮已完整读取以下规范及所需资源：
+
+| Skill | 规范路径 | 实际复用 |
+| --- | --- | --- |
+| `quant-software-architecture` | `E:/Skills/03_research_specification/quant-software-architecture/SKILL.md` | 沿用现有 gateway、传输与校验边界，无新框架或脚手架 |
+| `quant-research-workflow` | `E:/Skills/03_research_specification/quant-research-workflow/SKILL.md` | 阶段证据与回顾映射到本目录现有规格、验证记录 |
+| `debugging-and-error-recovery` | `E:/Skills/03_research_specification/01_agent_coding_rules/agent-skills/skills/debugging-and-error-recovery/SKILL.md` | 先保存原始响应，复现身份误报，再加回归并实机复验 |
+| `ml4t-validate-data` | `E:/Skills/000_skill_upstream/ml4t-skills/data/validate-data/SKILL.md` | 复用原始数据协议，区分检索、报价、交割及到期时钟；不填造可执行行情 |
+
+之前阶段的相关技能与边界：
+
 | Skill | 用途 | 本次边界 |
 | --- | --- | --- |
 | `vault-query` | 检索本地材料并阅读原文载荷 | Obsidian 原始证据只读；标题不能当结论 |
@@ -36,3 +50,13 @@
 5. 先查询客户端真实合约再配置白名单；非空字典和 API 无异常都不能代替有效的金融字段。
 6. 持久化批次的输入指纹包含数据、单位修正规则及实现代码；实现改变后不能误认作同一验收批次。
 7. 客户端提供期货菜单、返回主力代码和非零最新价，仍可能只是在读旧模拟快照；必须核对具体合约的报价日期，不能用心跳日期代替行情日期。
+8. GUI 的代码、显示名称和底部日期是不同字段；月连续名称不构成唯一合约身份，具体月份也不证明行情新鲜。应同代码、同通道、同时间对照。
+9. 官方示例及真实响应中的交易所元数据可采用全称；只规范化已知市场别名，不放宽品种、月份或账户核验。
+
+## 2026-10-23 回顾
+
+- 预期与实际：期货入口日志应有两个专属标记；再次出现通用日志时，独立心跳确实已停。新建明确命名的 QMT 模型后恢复，不将原因武断归于缓存。
+- 数据缺陷与修复：元数据市场命名与查询后缀不同导致误报；回归用例及真实 QMT 对照证明修复有效。报价依旧陈旧，数据门禁未通过。
+- 复用与增量：复用传输、详情和报价校验，仅扩展 `inspect_market()`；测试 59 项通过，四组八代码的原始证据保存在忽略目录。
+- 下一实验：读取 GUI 同一行逐笔日期，与全推缓存核对；如确有差异，再定位行情中心与交易中心通道。验收要求有效具体月份、可信生命周期及当期行情分别成立。
+- 可复用候选：多时钟、原始证据及最小复现规则已有上述排障与数据校验规范覆盖；本次市场命名经验暂保留项目内。决定为 **reuse; no skill change**，不在技能库保存客户端状态、私有响应或未经独立验证的通用结论。

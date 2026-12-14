@@ -3,7 +3,7 @@
 
 print("QIS FUTURES LOADER v2: explicit callbacks, dispatch disabled")
 
-_qis_path = "E:/tools/Platform_QMT_AI_MCP/Platform_QMT-MCP/qmt/futures_bridge.py"
+_qis_path = "E:/tools/qmt-data-api-mcp/Platform_QMT-MCP/qmt/futures_bridge.py"
 _qis_runtime = {"__name__": "qis_futures_runtime", "__file__": _qis_path}
 with open(_qis_path, encoding="utf-8-sig") as _qis_file:
     exec(compile(_qis_file.read(), _qis_path, "exec"), _qis_runtime)

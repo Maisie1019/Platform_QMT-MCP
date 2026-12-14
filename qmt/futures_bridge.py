@@ -9,7 +9,7 @@ Futures order support must follow actual FUTURE account/metadata verification.
 
 import os
 
-PROJECT = "E:/tools/Platform_QMT_AI_MCP/Platform_QMT-MCP"
+PROJECT = "E:/tools/qmt-data-api-mcp/Platform_QMT-MCP"
 WORKSPACE = "E:/QuantCode"
 _source = WORKSPACE + "/_framework/qmt/qmt_bridge.py"
 with open(_source, encoding="utf-8-sig") as _stream:
@@ -83,15 +83,33 @@ def _instrument_detail(context, symbol):
 
 
 def _validate_instrument(symbol, result):
+    if not re.match(r"^[A-Za-z]+[0-9]{3,4}\.(SF|DF|ZF|INE|GF)$", symbol):
+        raise ValueError("A series code is read-only; it does not identify a dated contract")
     if not isinstance(result, dict) or not result.get("InstrumentID"):
         raise ValueError("No identifiable futures instrument details for " + symbol)
-    if result["InstrumentID"] + "." + str(result.get("ExchangeID")) != symbol:
+    # Metadata uses exchange names (SHFE/DCE/...) in some QMT versions,
+    # while query codes use market abbreviations (SF/DF/...). Preserve raw
+    # evidence and normalize only the documented exchange identity.
+    markets = {"SF": "SF", "SHFE": "SF", "DF": "DF", "DCE": "DF",
+               "ZF": "ZF", "CZCE": "ZF", "INE": "INE", "GF": "GF", "GFEX": "GF"}
+    market = markets.get(result.get("ExchangeID"))
+    if str(result["InstrumentID"]) + "." + str(market) != symbol:
         raise ValueError("Futures instrument identity mismatch for " + symbol)
     for field in ("VolumeMultiple", "PriceTick"):
         value = result.get(field)
         if not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
             raise ValueError("Missing or invalid " + field + " for " + symbol)
     return result
+
+
+def _inspection_symbols(symbols):
+    """Allow bounded series comparisons without relaxing the strategy allowlist."""
+    if not isinstance(symbols, list) or not 1 <= len(symbols) <= 12:
+        raise ValueError("Inspect between one and twelve futures codes")
+    for symbol in symbols:
+        if not isinstance(symbol, str) or not re.match(
+                r"^[A-Za-z]+[0-9]{2,4}\.(SF|DF|ZF|INE|GF)$", symbol):
+            raise ValueError("Only futures codes may be inspected")
 
 
 def _quote_check(quote):
@@ -152,7 +170,7 @@ def process_request(request, context):
         # The stock dispatch loop is deliberately unreachable from this model.
         # Sharing transport never grants the equity implementation futures powers.
         raise ValueError("Futures bridge is capability-verification only; dispatch disabled")
-    if action != "futures_probe":
+    if action not in ("futures_probe", "futures_inspect"):
         return _base_process_request(request, context)
     identity = request["id"]
     if not re.match(r"^[A-Za-z0-9_]{1,100}$", identity):
@@ -161,10 +179,16 @@ def process_request(request, context):
     if not time.time() < expires <= time.time() + 65:
         raise ValueError("Expired request")
     symbols = request["symbols"]
-    _symbols(symbols)
+    if action == "futures_probe":
+        _symbols(symbols)
+    else:
+        _inspection_symbols(symbols)
     result = {"quotes": {}, "details": {}, "instrument_errors": {}}
     try:
-        result["quotes"] = _quotes(context, symbols) or {}
+        if action == "futures_inspect":
+            result["quotes"] = context.get_full_tick(symbols) or {}
+        else:
+            result["quotes"] = _quotes(context, symbols) or {}
     except Exception as error:
         result["quote_error"] = str(error)
     for symbol in symbols:
@@ -179,12 +203,14 @@ def process_request(request, context):
     result["quote_checks"] = {symbol: _quote_check(result["quotes"].get(symbol)) for symbol in symbols}
     result["quotes_available"] = all(row["price_available"] for row in result["quote_checks"].values())
     result["fresh_quotes_verified"] = all(row["fresh"] for row in result["quote_checks"].values())
-    result["discovery"] = _discover_contracts(context)
-    try:
-        result["account"] = _snapshot()
-        result["future_account_verified"] = True
-    except Exception as error:
-        result["future_account_verified"] = False
-        result["account_error"] = str(error)
+    if action == "futures_probe":
+        result["discovery"] = _discover_contracts(context)
+        try:
+            result["account"] = _snapshot()
+            result["future_account_verified"] = True
+        except Exception as error:
+            result["future_account_verified"] = False
+            result["account_error"] = str(error)
+    result["read_only"] = True
     result["dispatch_enabled"] = False
     return {"id": identity, "state": "ok", "time": time.time(), "data": result}

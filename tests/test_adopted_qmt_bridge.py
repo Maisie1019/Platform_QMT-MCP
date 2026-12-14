@@ -364,7 +364,7 @@ def test_bootstrap_reports_loaded_before_qmt_calls_init(tmp_path, capsys):
     source_root = Path(__file__).parents[1] / "qmt"
     target_root = tmp_path / "_framework/qmt"
     target_root.mkdir(parents=True)
-    bridge_text = Path('E:/tools/Platform_QMT_AI_MCP/Platform_QMT-MCP/qmt/etf_bridge.py').read_text(encoding="utf-8-sig")
+    bridge_text = Path('E:/tools/qmt-data-api-mcp/Platform_QMT-MCP/qmt/etf_bridge.py').read_text(encoding="utf-8-sig")
     (target_root / "qmt_bridge.py").write_text(
         bridge_text.replace("E:/quantcode", tmp_path.as_posix()), encoding="utf-8"
     )

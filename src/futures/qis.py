@@ -91,11 +91,16 @@ class QisAdapter:
 class ResearchDataset:
     """Load existing cached artifacts; never import research's conflicting src package."""
 
-    def __init__(self, root, tag='v6'):
+    def __init__(self, root, tag='v6', end_date=None):
         self.root = Path(root).resolve()
+        self.end_date = pd.Timestamp(end_date).normalize() if end_date is not None else None
         self.processed = self.root / 'data' / 'processed' / tag
         self.positions = pd.read_parquet(self.processed / 'daily_positions.parquet')
         self.positions['trade_date'] = pd.to_datetime(self.positions['trade_date'])
+        if self.end_date is not None:
+            self.positions = self.positions[self.positions['trade_date'] <= self.end_date].copy()
+        if self.positions['trade_date'].nunique() < 2:
+            raise ValueError('historical window requires a base date and an executable signal date')
         self.contracts = pd.read_parquet(self.root / 'data/raw/contracts.parquet')
         if self.contracts['ts_code'].duplicated().any():
             raise ValueError('duplicate contract metadata')
@@ -116,6 +121,10 @@ class ResearchDataset:
             frames.append(frame[frame['ts_code'].isin(symbols)])
         self.market = pd.concat(frames, ignore_index=True)
         self.market['trade_date'] = pd.to_datetime(self.market['trade_date'].astype(str))
+        if self.end_date is not None:
+            # Cut raw observations before constructing previous-session references.
+            # The full source files remain unchanged and retain their provenance.
+            self.market = self.market[self.market['trade_date'] <= self.end_date].copy()
         if self.market.duplicated(['trade_date', 'ts_code']).any():
             raise ValueError('duplicate market rows; audit rather than choose an arbitrary row')
         life = self.contracts.set_index('ts_code')[['list_date', 'delist_date']].apply(pd.to_datetime)
@@ -149,6 +158,8 @@ class ResearchDataset:
 
     def parity(self):
         original = pd.read_csv(self.processed / 'index_level.csv', index_col=0, parse_dates=True)
+        if self.end_date is not None:
+            original = original.loc[original.index <= self.end_date]
         rebuilt = self.adapter.research_returns().reindex(original.index)
         difference = rebuilt - original['ret']
         # The base date initializes the index using same-day information; exclude
